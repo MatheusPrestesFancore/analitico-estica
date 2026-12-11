@@ -1,0 +1,98 @@
+// src/types/integrations.ts
+import type { EsticaRole } from './auth';
+
+export type IntegrationType = 'movimentos_diarios' | 'indicadores_consolidados';
+
+export type IntegrationStatus =
+  | 'nao_configurada'
+  | 'aguardando_validacao'
+  | 'ativa'
+  | 'desativada'
+  | 'erro_de_conexao'
+  | 'desvinculada';
+
+export type EsticaFieldCategory = 'identificacao' | 'metrica';
+
+export type EsticaFieldKey =
+  | 'unidade'
+  | 'data'
+  | 'periodo'
+  | 'movimento_id'
+  | 'sessoes_25_min'
+  | 'sessoes_50_min'
+  | 'sessoes_experimentais'
+  | 'faltas_experimentais'
+  | 'faltas_clientes'
+  | 'cancelamentos'
+  | 'total_atendimentos'
+  | 'no_show_experimental'
+  | 'observacoes';
+
+export interface EsticaFieldDefinition {
+  key: EsticaFieldKey;
+  label: string;
+  category: EsticaFieldCategory;
+  description: string;
+  sampleValue: string | number;
+}
+
+export interface ColumnMappingEntry {
+  field_key: EsticaFieldKey;
+  column_letter: string;
+  sheet_header?: string;
+  preserve_formula: boolean;
+}
+
+export type FieldMapping = Partial<Record<EsticaFieldKey, ColumnMappingEntry>>;
+
+export interface SheetIntegrationConfig {
+  integration_id: string;
+  unidade_id: string;
+  unidade_nome: string;
+  spreadsheet_url: string;
+  spreadsheet_id: string;
+  sheet_name: string;
+  integration_type: IntegrationType;
+  field_mapping: FieldMapping;
+  preserve_unmapped_columns: boolean;
+  integration_status: IntegrationStatus;
+  created_at: string;
+  updated_at: string;
+  last_validated_at?: string | null;
+  last_sync_at?: string | null;
+  last_error?: string | null;
+  deactivated_at?: string | null;
+  deactivated_by?: string | null;
+  reactivated_at?: string | null;
+  unlinked_at?: string | null;
+  unlinked_by?: string | null;
+}
+
+export type IntegrationActionType =
+  | 'test'
+  | 'activate'
+  | 'deactivate'
+  | 'reactivate'
+  | 'unlink';
+
+export type EsticaUserRole = EsticaRole;
+
+export interface EsticaUserSession {
+  user_id: string;
+  nome: string;
+  email: string;
+  role: EsticaUserRole;
+  unidade_id: string | null;
+  cidade_uf: string;
+}
+
+export interface IntegrationSyncLog {
+  sync_id: string;
+  integration_id: string;
+  unidade_id: string;
+  movement_id: string;
+  status: 'not_configured' | 'skipped_inactive' | 'success' | 'error';
+  operation?: 'insert' | 'update' | 'none';
+  error_message?: string;
+  executed_at: string;
+}

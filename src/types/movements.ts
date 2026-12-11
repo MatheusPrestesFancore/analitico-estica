@@ -1,0 +1,78 @@
+// src/types/movements.ts
+
+export type MovimentoPeriodo = 'Matutino' | 'Vespertino';
+export type MovimentoRecordStatus = 'Rascunho' | 'Enviado';
+export type MovimentoFormStatus = 'Novo movimento' | MovimentoRecordStatus;
+
+export interface MovementSyncSummary {
+  triggered: boolean;
+  total_active_integrations: number;
+  synced_count: number;
+  failed_count: number;
+  last_sync_at?: string;
+  details?: string;
+}
+
+export interface MovementRecord {
+  movement_id: string;
+  unidade_id: string;
+  unidade_nome: string;
+  data_movimento: string; // YYYY-MM-DD
+  periodo: MovimentoPeriodo;
+  sessoes_25: number;
+  sessoes_50: number;
+  sessoes_experimentais: number;
+  faltas_experimentais: number;
+  faltas_clientes: number;
+  cancelamentos: number;
+  observacoes: string;
+  total_atendimentos: number;
+  no_show_percentual: number | null;
+  status: MovimentoRecordStatus;
+  responsavel_uid: string;
+  responsavel_email: string;
+  revisao: number;
+  created_at: string;
+  updated_at: string;
+  sync_summary?: MovementSyncSummary;
+}
+
+export interface SaveMovementInput {
+  movement_id?: string | null;
+  unidade_id: string;
+  data_movimento: string;
+  periodo: MovimentoPeriodo;
+  sessoes_25: number;
+  sessoes_50: number;
+  sessoes_experimentais: number;
+  faltas_experimentais: number;
+  faltas_clientes: number;
+  cancelamentos: number;
+  observacoes: string;
+  status: MovimentoRecordStatus;
+}
+
+export interface SaveMovementResult {
+  ok: boolean;
+  record?: MovementRecord;
+  error?: string;
+  code?: string;
+  statusCode?: number;
+}
+
+/**
+ * Arquitetura reservada para etapa futura:
+ * correção ou cancelamento lógico administrativo de movimentos enviados com trilha de auditoria.
+ * Não expor botões nem mutações de enviados nesta versão.
+ */
+export interface MovementLogicalAuditEntry {
+  audit_id: string;
+  movement_id: string;
+  unidade_id: string;
+  action: 'logical_correction' | 'logical_cancellation';
+  reason: string;
+  actor_uid: string;
+  actor_email: string;
+  previous_snapshot: Partial<MovementRecord>;
+  created_at: string;
+}

@@ -1,0 +1,14 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "integrations",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "unidade_id", "order": "ASCENDING" },
+        { "fieldPath": "integration_type", "order": "ASCENDING" },
+        { "fieldPath": "integration_status", "order": "ASCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}
