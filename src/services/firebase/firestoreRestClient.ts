@@ -1,4 +1,9 @@
 // src/services/firebase/firestoreRestClient.ts
+//
+// Cliente REST do Cloud Firestore que SEMPRE repassa o ID Token do chamador
+// (usuário final ou identidade de serviço). Assim, toda leitura/gravação feita
+// pelo backend da Vercel é avaliada pelas regras de segurança (firestore.rules):
+// não há chave privada de Service Account nem bypass de regras.
 
 export class FirestoreRestError extends Error {
   statusCode: number;
@@ -20,11 +25,19 @@ export interface FirestoreDocSnapshot<T = Record<string, unknown>> {
 
 export type FirestoreWriteOp =
   | {
+      /** Grava o documento inteiro (cria ou substitui). */
       type: 'set';
       path: string;
       data: Record<string, unknown>;
     }
   | {
+      /** Cria o documento; falha (409) se ele já existir. */
+      type: 'create';
+      path: string;
+      data: Record<string, unknown>;
+    }
+  | {
+      /** Atualiza somente os campos informados; falha se o documento não existir. */
       type: 'update';
       path: string;
       data: Record<string, unknown>;
@@ -34,9 +47,15 @@ export type FirestoreWriteOp =
       path: string;
     };
 
+export type FirestoreFilterOp =
+  | 'EQUAL'
+  | 'IN'
+  | 'GREATER_THAN_OR_EQUAL'
+  | 'LESS_THAN_OR_EQUAL';
+
 export interface FirestoreFilter {
   field: string;
-  op: 'EQUAL' | 'IN';
+  op: FirestoreFilterOp;
   value: unknown;
 }
 
@@ -57,6 +76,8 @@ export interface FirestoreDbClient {
     writes: FirestoreWriteOp[],
     idToken: string
   ): Promise<void>;
+  /** Commit atômico sem transação de leitura (batched write). */
+  commitWrites(writes: FirestoreWriteOp[], idToken: string): Promise<void>;
   setDocument(
     path: string,
     data: Record<string, unknown>,
@@ -75,6 +96,7 @@ type FirestoreRestValue =
   | { integerValue: string }
   | { doubleValue: number }
   | { stringValue: string }
+  | { timestampValue: string }
   | { arrayValue: { values?: FirestoreRestValue[] } }
   | { mapValue: { fields?: Record<string, FirestoreRestValue> } };
 
@@ -103,6 +125,43 @@ function getFirestoreBaseUrl(): { baseUrl: string; documentRoot: string } {
     baseUrl: `${origin}/v1/${documentRoot}`,
     documentRoot,
   };
+}
+
+// Qualquer caractere exceto '/' e caracteres de controle; '.', '..' e IDs reservados (__x__) são recusados.
+// eslint-disable-next-line no-control-regex
+const SAFE_SEGMENT = /^[^/\u0000-\u001f]{1,1500}$/;
+const RESERVED_ID = /^__.*__$/;
+
+/**
+ * Valida e codifica um caminho "colecao/doc[/subcolecao/doc]".
+ * Impede path traversal ("..", "/" embutido em IDs vindos da requisição)
+ * e caracteres que alterariam a URL da API REST.
+ */
+export function encodeDocPath(path: string): string {
+  const segments = path.split('/');
+  if (segments.length === 0 || segments.length % 2 !== 0) {
+    throw new FirestoreRestError(400, 'INVALID_DOCUMENT_PATH', 'Caminho de documento inválido.');
+  }
+  for (const seg of segments) {
+    if (!SAFE_SEGMENT.test(seg) || seg === '.' || seg === '..' || RESERVED_ID.test(seg)) {
+      throw new FirestoreRestError(
+        400,
+        'INVALID_DOCUMENT_ID',
+        'Identificador de documento inválido.'
+      );
+    }
+  }
+  return segments.map((s) => encodeURIComponent(s)).join('/');
+}
+
+export function isSafeDocId(id: unknown): id is string {
+  return (
+    typeof id === 'string' &&
+    SAFE_SEGMENT.test(id) &&
+    id !== '.' &&
+    id !== '..' &&
+    !RESERVED_ID.test(id)
+  );
 }
 
 function toFirestoreValue(val: unknown): FirestoreRestValue {
@@ -155,6 +214,7 @@ function fromFirestoreValue(val: FirestoreRestValue): unknown {
   if ('integerValue' in val) return Number(val.integerValue);
   if ('doubleValue' in val) return val.doubleValue;
   if ('stringValue' in val) return val.stringValue;
+  if ('timestampValue' in val) return val.timestampValue;
   if ('arrayValue' in val) {
     return (val.arrayValue.values ?? []).map((item) => fromFirestoreValue(item));
   }
@@ -184,12 +244,13 @@ async function parseErrorResponse(res: Response): Promise<{
   message: string;
 }> {
   try {
-    const json = (await res.json()) as {
-      error?: { status?: string; message?: string };
-    };
+    const json = (await res.json()) as
+      | { error?: { status?: string; message?: string } }
+      | Array<{ error?: { status?: string; message?: string } }>;
+    const errObj = Array.isArray(json) ? json[0]?.error : json.error;
     return {
-      status: json.error?.status || 'FIRESTORE_ERROR',
-      message: json.error?.message || `Erro Firestore (${res.status})`,
+      status: errObj?.status || 'FIRESTORE_ERROR',
+      message: errObj?.message || `Erro Firestore (${res.status})`,
     };
   } catch {
     return {
@@ -199,20 +260,62 @@ async function parseErrorResponse(res: Response): Promise<{
   }
 }
 
-function mapHttpFailure(httpStatus: number, status: string, message: string): FirestoreRestError {
+export function mapHttpFailure(
+  httpStatus: number,
+  status: string,
+  message: string
+): FirestoreRestError {
   if (httpStatus === 401 || status === 'UNAUTHENTICATED') {
     return new FirestoreRestError(401, 'SESSION_EXPIRED', 'Token expirado ou inválido no Firestore.');
   }
   if (httpStatus === 403 || status === 'PERMISSION_DENIED') {
     return new FirestoreRestError(403, 'FIRESTORE_PERMISSION_DENIED', 'Acesso negado pelas regras de segurança do Firestore.');
   }
-  if (httpStatus === 409 || status === 'ABORTED' || status === 'ALREADY_EXISTS') {
+  if (status === 'ALREADY_EXISTS') {
+    return new FirestoreRestError(409, 'ALREADY_EXISTS', 'O registro já existe (gravação concorrente detectada).');
+  }
+  if (status === 'FAILED_PRECONDITION') {
+    if (/index/i.test(message)) {
+      return new FirestoreRestError(
+        503,
+        'FIRESTORE_INDEX_REQUIRED',
+        'Índice do Firestore ausente. Publique o arquivo firestore.indexes.json (firebase deploy --only firestore:indexes).'
+      );
+    }
+    return new FirestoreRestError(409, 'PRECONDITION_FAILED', 'O registro foi alterado ou já existe (gravação concorrente detectada).');
+  }
+  if (httpStatus === 409 || status === 'ABORTED') {
     return new FirestoreRestError(409, 'TRANSACTION_CONFLICT', 'Conflito de gravação concorrente. Tente novamente.');
   }
   if (httpStatus === 404 || status === 'NOT_FOUND') {
     return new FirestoreRestError(404, 'NOT_FOUND', message);
   }
   return new FirestoreRestError(500, status, message);
+}
+
+function formatWrites(writes: FirestoreWriteOp[], documentRoot: string) {
+  return writes.map((w) => {
+    const docName = `${documentRoot}/${encodeDocPath(w.path)}`;
+    if (w.type === 'delete') {
+      return { delete: docName };
+    }
+    if (w.type === 'update') {
+      return {
+        update: { name: docName, fields: toFirestoreFields(w.data) },
+        updateMask: { fieldPaths: Object.keys(w.data).map((k) => `\`${k}\``) },
+        currentDocument: { exists: true },
+      };
+    }
+    if (w.type === 'create') {
+      return {
+        update: { name: docName, fields: toFirestoreFields(w.data) },
+        currentDocument: { exists: false },
+      };
+    }
+    return {
+      update: { name: docName, fields: toFirestoreFields(w.data) },
+    };
+  });
 }
 
 export class RestFirestoreClient implements FirestoreDbClient {
@@ -225,7 +328,7 @@ export class RestFirestoreClient implements FirestoreDbClient {
     const qs = transaction
       ? `?transaction=${encodeURIComponent(transaction)}`
       : '';
-    const res = await fetch(`${baseUrl}/${path}${qs}`, {
+    const res = await fetch(`${baseUrl}/${encodeDocPath(path)}${qs}`, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${idToken}`,
@@ -351,32 +454,19 @@ export class RestFirestoreClient implements FirestoreDbClient {
     writes: FirestoreWriteOp[],
     idToken: string
   ): Promise<void> {
+    await this.commit(writes, idToken, transaction);
+  }
+
+  async commitWrites(writes: FirestoreWriteOp[], idToken: string): Promise<void> {
+    await this.commit(writes, idToken);
+  }
+
+  private async commit(
+    writes: FirestoreWriteOp[],
+    idToken: string,
+    transaction?: string
+  ): Promise<void> {
     const { baseUrl, documentRoot } = getFirestoreBaseUrl();
-
-    const formattedWrites = writes.map((w) => {
-      const docName = `${documentRoot}/${w.path}`;
-      if (w.type === 'delete') {
-        return { delete: docName };
-      }
-      if (w.type === 'update') {
-        const fieldPaths = Object.keys(w.data);
-        return {
-          update: {
-            name: docName,
-            fields: toFirestoreFields(w.data),
-          },
-          updateMask: { fieldPaths },
-          currentDocument: { exists: true },
-        };
-      }
-      return {
-        update: {
-          name: docName,
-          fields: toFirestoreFields(w.data),
-        },
-      };
-    });
-
     const res = await fetch(`${baseUrl}:commit`, {
       method: 'POST',
       headers: {
@@ -384,8 +474,8 @@ export class RestFirestoreClient implements FirestoreDbClient {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        transaction,
-        writes: formattedWrites,
+        ...(transaction ? { transaction } : {}),
+        writes: formatWrites(writes, documentRoot),
       }),
       cache: 'no-store',
     });
@@ -401,23 +491,7 @@ export class RestFirestoreClient implements FirestoreDbClient {
     data: Record<string, unknown>,
     idToken: string
   ): Promise<void> {
-    const { baseUrl } = getFirestoreBaseUrl();
-    const res = await fetch(`${baseUrl}/${path}`, {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        fields: toFirestoreFields(data),
-      }),
-      cache: 'no-store',
-    });
-
-    if (!res.ok) {
-      const err = await parseErrorResponse(res);
-      throw mapHttpFailure(res.status, err.status, err.message);
-    }
+    await this.commit([{ type: 'set', path, data }], idToken);
   }
 
   async updateFields(
@@ -425,30 +499,7 @@ export class RestFirestoreClient implements FirestoreDbClient {
     data: Record<string, unknown>,
     idToken: string
   ): Promise<void> {
-    const { baseUrl } = getFirestoreBaseUrl();
-    const maskParams = Object.keys(data)
-      .map((field) => `updateMask.fieldPaths=${encodeURIComponent(field)}`)
-      .join('&');
-
-    const res = await fetch(
-      `${baseUrl}/${path}?currentDocument.exists=true&${maskParams}`,
-      {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          fields: toFirestoreFields(data),
-        }),
-        cache: 'no-store',
-      }
-    );
-
-    if (!res.ok) {
-      const err = await parseErrorResponse(res);
-      throw mapHttpFailure(res.status, err.status, err.message);
-    }
+    await this.commit([{ type: 'update', path, data }], idToken);
   }
 }
 

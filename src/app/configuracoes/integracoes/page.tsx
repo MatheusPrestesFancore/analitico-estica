@@ -52,6 +52,15 @@ export default function IntegracoesPage() {
     onClose: onPreviewClose,
   } = useDisclosure();
 
+  const [googleStatus, setGoogleStatus] = useState<{
+    connected: boolean;
+    connect_flow_available: boolean;
+    service_identity_configured: boolean;
+    source: 'firestore' | 'env' | null;
+    account_email: string | null;
+  } | null>(null);
+  const [googleBusy, setGoogleBusy] = useState<boolean>(false);
+
   const textColor = useColorModeValue('#182E54', '#F2F6FF');
   const mutedText = useColorModeValue('#5B6E8C', '#94A8C7');
 
@@ -85,9 +94,83 @@ export default function IntegracoesPage() {
     }
   }, [isAdmin, authorizedFetch, handleUnauthorizedResponse, toast]);
 
+  const fetchGoogleStatus = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const res = await authorizedFetch('/api/integrations/google/status', { cache: 'no-store' });
+      if (await handleUnauthorizedResponse(res.status)) return;
+      if (res.ok) {
+        setGoogleStatus(await res.json());
+      }
+    } catch {
+      setGoogleStatus(null);
+    }
+  }, [isAdmin, authorizedFetch, handleUnauthorizedResponse]);
+
   useEffect(() => {
     fetchIntegrations();
-  }, [fetchIntegrations]);
+    fetchGoogleStatus();
+  }, [fetchIntegrations, fetchGoogleStatus]);
+
+  // Resultado do retorno do consentimento Google (?google_oauth=connected|error)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const result = params.get('google_oauth');
+    if (!result) return;
+    toast({
+      title: result === 'connected' ? 'Conta Google conectada' : 'Autorização Google não concluída',
+      description:
+        result === 'connected'
+          ? 'Use "Testar conexão" e "Ativar" em cada planilha para iniciar a sincronização.'
+          : `Motivo: ${params.get('reason') || 'desconhecido'}.`,
+      status: result === 'connected' ? 'success' : 'error',
+      duration: 6000,
+      isClosable: true,
+    });
+    window.history.replaceState(null, '', window.location.pathname);
+  }, [toast]);
+
+  const handleConnectGoogle = async () => {
+    setGoogleBusy(true);
+    try {
+      const res = await authorizedFetch('/api/integrations/google/oauth/start', { method: 'POST' });
+      if (await handleUnauthorizedResponse(res.status)) return;
+      const data = (await res.json()) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || 'Não foi possível iniciar a autorização Google.');
+      }
+      window.location.assign(data.url);
+    } catch (err) {
+      toast({
+        title: 'Conexão Google indisponível',
+        description: err instanceof Error ? err.message : 'Erro ao iniciar OAuth.',
+        status: 'error',
+        duration: 6000,
+        isClosable: true,
+      });
+      setGoogleBusy(false);
+    }
+  };
+
+  const handleRetrySync = async () => {
+    setGoogleBusy(true);
+    try {
+      const res = await authorizedFetch('/api/integrations/sync/retry', { method: 'POST' });
+      if (await handleUnauthorizedResponse(res.status)) return;
+      const data = (await res.json()) as { message?: string; error?: string; failed?: number };
+      toast({
+        title: res.ok ? 'Reenvio executado' : 'Reenvio não executado',
+        description: data.message || data.error,
+        status: res.ok ? (data.failed ? 'warning' : 'success') : 'error',
+        duration: 6000,
+        isClosable: true,
+      });
+      await fetchIntegrations();
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
 
   const handleSaveIntegration = async (
     payload: SaveIntegrationPayload
@@ -239,6 +322,11 @@ export default function IntegracoesPage() {
                     : 'Google Sheets API Não Configurada'}
                 </Badge>
               )}
+              {isAdmin && googleStatus?.connected && googleStatus.account_email && (
+                <Text fontSize="xs" color={mutedText}>
+                  Conta: {googleStatus.account_email}
+                </Text>
+              )}
             </HStack>
             <Heading size="lg" color={textColor}>
               Integrações com Google Sheets
@@ -247,6 +335,36 @@ export default function IntegracoesPage() {
               Gerenciamento administrativo de planilhas por franquia, campos enviados e mapeamento de colunas.
             </Text>
           </Box>
+          {isAdmin && (
+            <HStack spacing={2} flexWrap="wrap">
+              {googleStatus?.connect_flow_available && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  borderRadius="lg"
+                  isLoading={googleBusy}
+                  onClick={handleConnectGoogle}
+                >
+                  {googleStatus.connected && googleStatus.source === 'firestore'
+                    ? 'Reconectar conta Google'
+                    : 'Conectar conta Google'}
+                </Button>
+              )}
+              {googleSheetsConfigured && (
+                <Button
+                  size="sm"
+                  bg="#1556BC"
+                  color="white"
+                  _hover={{ bg: '#11469A' }}
+                  borderRadius="lg"
+                  isLoading={googleBusy}
+                  onClick={handleRetrySync}
+                >
+                  Reenviar pendentes
+                </Button>
+              )}
+            </HStack>
+          )}
         </HStack>
 
         {!isAdmin ? (
@@ -283,9 +401,12 @@ export default function IntegracoesPage() {
               <Alert status="info" borderRadius="lg" variant="left-accent">
                 <AlertIcon />
                 <Box fontSize="sm">
-                  <AlertTitle>Google Sheets API ainda não configurada (Etapa 2)</AlertTitle>
+                  <AlertTitle>Google Sheets API ainda não configurada</AlertTitle>
                   <AlertDescription>
-                    As configurações já são persistidas no Cloud Firestore. Quando a autorização Google OAuth 2.0 (<code>GOOGLE_OAUTH_CLIENT_ID</code>, <code>GOOGLE_OAUTH_CLIENT_SECRET</code> e tokens seguros no servidor) for configurada, os botões <strong>Testar conexão</strong>, <strong>Ativar</strong> e a sincronização automática serão habilitados.
+                    As configurações já são persistidas no Cloud Firestore. {googleStatus?.connect_flow_available
+                      ? <>Clique em <strong>Conectar conta Google</strong> e autorize o acesso às planilhas com a conta que é editora delas.</>
+                      : <>Configure na Vercel <code>GOOGLE_OAUTH_CLIENT_ID</code>, <code>GOOGLE_OAUTH_CLIENT_SECRET</code>, <code>GOOGLE_OAUTH_REDIRECT_URI</code>, <code>GOOGLE_TOKEN_ENCRYPTION_KEY</code>, <code>SYNC_SERVICE_EMAIL</code> e <code>SYNC_SERVICE_PASSWORD</code> para habilitar a conexão.</>}{' '}
+                    Depois disso, os botões <strong>Testar conexão</strong>, <strong>Ativar</strong> e a sincronização automática serão habilitados.
                   </AlertDescription>
                 </Box>
               </Alert>

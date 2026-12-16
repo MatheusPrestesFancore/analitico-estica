@@ -5,6 +5,9 @@ import {
   requireAuthenticatedSession,
 } from '@/src/services/auth/firebaseServerAuth';
 
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
 export async function GET(req: NextRequest) {
   try {
     const { session } = await requireAuthenticatedSession(req);

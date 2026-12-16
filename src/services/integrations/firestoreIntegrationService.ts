@@ -1,23 +1,27 @@
 // src/services/integrations/firestoreIntegrationService.ts
 import {
   firestoreRestClient,
+  isSafeDocId,
   type FirestoreDbClient,
 } from '@/src/services/firebase/firestoreRestClient';
 import { AuthHttpError } from '@/src/services/auth/firebaseServerAuth';
 import type { AuthenticatedEsticaSession } from '@/src/types/auth';
 import type {
+  EsticaFieldKey,
   IntegrationActionType,
   IntegrationStatus,
   IntegrationType,
   SheetIntegrationConfig,
 } from '@/src/types/integrations';
 import {
+  ESTICA_FIELD_CATALOG,
   extractSpreadsheetId,
   normalizeColumnLetter,
 } from './spreadsheetUtils';
 import {
   isGoogleSheetsOAuthConfigured,
   verifyGoogleSheetAccess,
+  type GoogleSheetAccessCheckResult,
 } from './googleSheetsApiClient';
 
 export interface SaveIntegrationInput {
@@ -30,72 +34,121 @@ export interface SaveIntegrationInput {
   preserve_unmapped_columns: boolean;
 }
 
+const KNOWN_FIELD_KEYS = new Set<string>(ESTICA_FIELD_CATALOG.map((f) => f.key));
+
+type AccessChecker = typeof verifyGoogleSheetAccess;
+
+function requireAdmin(session: AuthenticatedEsticaSession): void {
+  if (session.user.role !== 'admin') {
+    throw new AuthHttpError(
+      403,
+      'ADMIN_REQUIRED',
+      'Acesso restrito aos administradores da franqueadora.'
+    );
+  }
+}
+
 export async function listIntegrationsForAdmin(
   session: AuthenticatedEsticaSession,
   idToken: string,
   unidadeId?: string | null,
   db: FirestoreDbClient = firestoreRestClient
 ): Promise<SheetIntegrationConfig[]> {
-  if (session.user.role !== 'admin') {
-    throw new AuthHttpError(
-      403,
-      'ADMIN_REQUIRED',
-      'Acesso restrito aos administradores da franqueadora.'
-    );
-  }
+  requireAdmin(session);
+  const allowedUnitIds = session.authorized_units.map((u) => u.unidade_id);
 
-  const filters = [];
+  let unitIds: string[] | null = null; // null = consulta geral (admin sem restrição)
   if (unidadeId && unidadeId !== 'ALL') {
-    const allowed = session.authorized_units.some(
-      (u) => u.unidade_id === unidadeId
-    );
-    if (!allowed) {
-      throw new AuthHttpError(
-        403,
-        'UNIT_NOT_AUTHORIZED',
-        'Unidade não autorizada para este administrador.'
-      );
+    if (!allowedUnitIds.includes(unidadeId)) {
+      throw new AuthHttpError(403, 'UNIT_NOT_AUTHORIZED', 'Unidade não autorizada para este administrador.');
     }
-    filters.push({
-      field: 'unidade_id',
-      op: 'EQUAL' as const,
-      value: unidadeId,
-    });
+    unitIds = [unidadeId];
+  } else if (session.admin_restricted) {
+    unitIds = allowedUnitIds;
   }
 
-  const rows = await db.runQuery<SheetIntegrationConfig>(
-    'integrations',
-    filters,
-    idToken
-  );
+  const rows =
+    unitIds === null
+      ? await db.runQuery<SheetIntegrationConfig>('integrations', [], idToken)
+      : (
+          await Promise.all(
+            unitIds.map((id) =>
+              db.runQuery<SheetIntegrationConfig>(
+                'integrations',
+                [{ field: 'unidade_id', op: 'EQUAL', value: id }],
+                idToken
+              )
+            )
+          )
+        ).flat();
 
-  const allowedUnitIds = new Set(
-    session.authorized_units.map((u) => u.unidade_id)
-  );
-
+  const allowedSet = new Set(allowedUnitIds);
   return rows
     .map((r) => r.data)
-    .filter((item) => allowedUnitIds.has(item.unidade_id))
-    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    .filter((item) => allowedSet.has(item.unidade_id))
+    .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
+}
+
+export function validateFieldMapping(
+  rawMapping: SheetIntegrationConfig['field_mapping'] | undefined,
+  integrationType: IntegrationType
+): SheetIntegrationConfig['field_mapping'] {
+  const cleanedMapping: SheetIntegrationConfig['field_mapping'] = {};
+  const usedColumns = new Map<string, string>();
+
+  for (const [key, entry] of Object.entries(rawMapping || {})) {
+    if (!entry) continue;
+    if (!KNOWN_FIELD_KEYS.has(key)) {
+      throw new AuthHttpError(400, 'UNKNOWN_FIELD', `Campo desconhecido no mapeamento: "${key}".`);
+    }
+    const col = normalizeColumnLetter(entry.column_letter || '');
+    if (!col) {
+      throw new AuthHttpError(
+        400,
+        'INCOMPLETE_MAPPING',
+        `Informe a coluna da planilha para o campo "${key}".`
+      );
+    }
+    const previous = usedColumns.get(col);
+    if (previous) {
+      throw new AuthHttpError(
+        400,
+        'DUPLICATE_COLUMN',
+        `A coluna ${col} foi usada para "${previous}" e "${key}". Cada campo precisa de uma coluna própria.`
+      );
+    }
+    usedColumns.set(col, key);
+    cleanedMapping[key as EsticaFieldKey] = {
+      field_key: key as EsticaFieldKey,
+      column_letter: col,
+      sheet_header: entry.sheet_header ? String(entry.sheet_header).trim().slice(0, 200) : '',
+      preserve_formula: entry.preserve_formula !== false,
+    };
+  }
+
+  if (Object.keys(cleanedMapping).length === 0) {
+    throw new AuthHttpError(400, 'EMPTY_MAPPING', 'Selecione e mapeie pelo menos um campo para envio.');
+  }
+  if (integrationType === 'movimentos_diarios' && !cleanedMapping.movimento_id) {
+    throw new AuthHttpError(
+      400,
+      'MOVEMENT_ID_REQUIRED',
+      'Mapeie o campo "Identificador do movimento": ele é a chave que impede linhas duplicadas na planilha.'
+    );
+  }
+  return cleanedMapping;
 }
 
 export async function saveIntegrationForAdmin(
   input: SaveIntegrationInput,
   session: AuthenticatedEsticaSession,
   idToken: string,
-  db: FirestoreDbClient = firestoreRestClient
+  db: FirestoreDbClient = firestoreRestClient,
+  oauthConfigured: () => Promise<boolean> = isGoogleSheetsOAuthConfigured
 ): Promise<SheetIntegrationConfig> {
-  if (session.user.role !== 'admin') {
-    throw new AuthHttpError(
-      403,
-      'ADMIN_REQUIRED',
-      'Acesso restrito aos administradores da franqueadora.'
-    );
-  }
+  requireAdmin(session);
 
-  const targetUnit = session.authorized_units.find(
-    (u) => u.unidade_id === input.unidade_id
-  );
+  const targetUnit = session.authorized_units.find((u) => u.unidade_id === input.unidade_id);
   if (!targetUnit) {
     throw new AuthHttpError(
       403,
@@ -113,13 +166,9 @@ export async function saveIntegrationForAdmin(
     );
   }
 
-  const sheetName = String(input.sheet_name || '').trim();
+  const sheetName = String(input.sheet_name || '').trim().slice(0, 100);
   if (!sheetName) {
-    throw new AuthHttpError(
-      400,
-      'MISSING_SHEET_NAME',
-      'Informe o nome da aba de destino.'
-    );
+    throw new AuthHttpError(400, 'MISSING_SHEET_NAME', 'Informe o nome da aba de destino.');
   }
 
   const integrationType: IntegrationType =
@@ -127,45 +176,31 @@ export async function saveIntegrationForAdmin(
       ? 'indicadores_consolidados'
       : 'movimentos_diarios';
 
-  const cleanedMapping: SheetIntegrationConfig['field_mapping'] = {};
-  for (const [key, entry] of Object.entries(input.field_mapping || {})) {
-    if (!entry) continue;
-    const col = normalizeColumnLetter(entry.column_letter || '');
-    if (!col) {
-      throw new AuthHttpError(
-        400,
-        'INCOMPLETE_MAPPING',
-        `Informe a coluna da planilha para o campo "${key}".`
-      );
-    }
-    cleanedMapping[key as keyof SheetIntegrationConfig['field_mapping']] = {
-      field_key: key as SheetIntegrationConfig['field_mapping'][keyof SheetIntegrationConfig['field_mapping']] extends { field_key: infer K } ? K : never,
-      column_letter: col,
-      sheet_header: entry.sheet_header ? String(entry.sheet_header).trim() : '',
-      preserve_formula: entry.preserve_formula !== false,
-    };
-  }
-
-  if (Object.keys(cleanedMapping).length === 0) {
-    throw new AuthHttpError(
-      400,
-      'EMPTY_MAPPING',
-      'Selecione e mapeie pelo menos um campo para envio.'
-    );
-  }
+  const cleanedMapping = validateFieldMapping(input.field_mapping, integrationType);
 
   const now = new Date().toISOString();
+  const requestedId = input.integration_id?.trim() || null;
+  if (requestedId && !isSafeDocId(requestedId)) {
+    throw new AuthHttpError(400, 'INVALID_INTEGRATION_ID', 'Identificador de integração inválido.');
+  }
   const integrationId =
-    input.integration_id?.trim() ||
-    `int-${targetUnit.unidade_id.toLowerCase()}-${Date.now()}`;
+    requestedId ||
+    `int-${targetUnit.unidade_id.toLowerCase().replace(/[^a-z0-9-]/g, '-')}-${Date.now()}`;
 
   const docPath = `integrations/${integrationId}`;
-  const existingSnap = await db.getDocument<SheetIntegrationConfig>(
-    docPath,
-    idToken
-  );
+  const existingSnap = await db.getDocument<SheetIntegrationConfig>(docPath, idToken);
   const existing = existingSnap.exists ? existingSnap.data : null;
 
+  if (requestedId && !existing) {
+    throw new AuthHttpError(404, 'NOT_FOUND', 'Integração não encontrada para edição.');
+  }
+  if (existing && existing.unidade_id !== targetUnit.unidade_id) {
+    throw new AuthHttpError(
+      400,
+      'UNIT_CHANGE_NOT_ALLOWED',
+      'Não é possível transferir uma integração para outra unidade. Cadastre um novo vínculo.'
+    );
+  }
   if (existing && existing.integration_status === 'desvinculada') {
     throw new AuthHttpError(
       400,
@@ -174,8 +209,8 @@ export async function saveIntegrationForAdmin(
     );
   }
 
-  // Não marca como ativa antes de validar acesso real à planilha via Google OAuth 2.0
-  const nextStatus: IntegrationStatus = isGoogleSheetsOAuthConfigured()
+  // Alterar planilha/aba/mapeamento exige nova validação antes de voltar a sincronizar.
+  const nextStatus: IntegrationStatus = (await oauthConfigured())
     ? 'aguardando_validacao'
     : 'nao_configurada';
 
@@ -193,7 +228,9 @@ export async function saveIntegrationForAdmin(
     created_at: existing?.created_at ?? now,
     updated_at: now,
     last_validated_at: null,
+    active_since: existing?.active_since ?? null,
     last_sync_at: existing?.last_sync_at ?? null,
+    last_sync_status: existing?.last_sync_status ?? null,
     last_error: null,
     deactivated_at: existing?.deactivated_at ?? null,
     deactivated_by: existing?.deactivated_by ?? null,
@@ -202,12 +239,15 @@ export async function saveIntegrationForAdmin(
     unlinked_by: existing?.unlinked_by ?? null,
   };
 
-  await db.setDocument(
-    docPath,
-    saved as unknown as Record<string, unknown>,
-    idToken
-  );
+  await db.setDocument(docPath, saved as unknown as Record<string, unknown>, idToken);
   return saved;
+}
+
+function writeTestColumnFor(integration: SheetIntegrationConfig): string | null {
+  const key = integration.field_mapping.movimento_id?.column_letter;
+  if (key) return key;
+  const first = Object.values(integration.field_mapping).find((m) => m?.column_letter);
+  return first?.column_letter ?? null;
 }
 
 export async function runIntegrationLifecycleAction(
@@ -215,32 +255,27 @@ export async function runIntegrationLifecycleAction(
   action: IntegrationActionType,
   session: AuthenticatedEsticaSession,
   idToken: string,
-  db: FirestoreDbClient = firestoreRestClient
+  db: FirestoreDbClient = firestoreRestClient,
+  checkAccess: AccessChecker = verifyGoogleSheetAccess
 ): Promise<{
   integration: SheetIntegrationConfig;
   message: string;
   ok: boolean;
+  check?: GoogleSheetAccessCheckResult;
 }> {
-  if (session.user.role !== 'admin') {
-    throw new AuthHttpError(
-      403,
-      'ADMIN_REQUIRED',
-      'Acesso restrito aos administradores da franqueadora.'
-    );
+  requireAdmin(session);
+  if (!isSafeDocId(integrationId)) {
+    throw new AuthHttpError(400, 'INVALID_INTEGRATION_ID', 'Identificador de integração inválido.');
   }
 
   const docPath = `integrations/${integrationId}`;
   const snap = await db.getDocument<SheetIntegrationConfig>(docPath, idToken);
-
   if (!snap.exists || !snap.data) {
     throw new AuthHttpError(404, 'NOT_FOUND', 'Integração não encontrada.');
   }
 
   const current = snap.data;
-  const unitAllowed = session.authorized_units.some(
-    (u) => u.unidade_id === current.unidade_id
-  );
-  if (!unitAllowed) {
+  if (!session.authorized_units.some((u) => u.unidade_id === current.unidade_id)) {
     throw new AuthHttpError(
       403,
       'UNIT_NOT_AUTHORIZED',
@@ -248,7 +283,7 @@ export async function runIntegrationLifecycleAction(
     );
   }
 
-  if (current.integration_status === 'desvinculada' && action !== 'test') {
+  if (current.integration_status === 'desvinculada') {
     throw new AuthHttpError(
       400,
       'INTEGRATION_UNLINKED',
@@ -257,20 +292,19 @@ export async function runIntegrationLifecycleAction(
   }
 
   const now = new Date().toISOString();
+  const persist = async (updated: SheetIntegrationConfig) => {
+    await db.setDocument(docPath, updated as unknown as Record<string, unknown>, idToken);
+    return updated;
+  };
 
   if (action === 'deactivate') {
-    const updated: SheetIntegrationConfig = {
+    const updated = await persist({
       ...current,
       integration_status: 'desativada',
       deactivated_at: now,
       deactivated_by: session.user.email,
       updated_at: now,
-    };
-    await db.setDocument(
-      docPath,
-      updated as unknown as Record<string, unknown>,
-      idToken
-    );
+    });
     return {
       ok: true,
       integration: updated,
@@ -280,18 +314,13 @@ export async function runIntegrationLifecycleAction(
   }
 
   if (action === 'unlink') {
-    const updated: SheetIntegrationConfig = {
+    const updated = await persist({
       ...current,
       integration_status: 'desvinculada',
       unlinked_at: now,
       unlinked_by: session.user.email,
       updated_at: now,
-    };
-    await db.setDocument(
-      docPath,
-      updated as unknown as Record<string, unknown>,
-      idToken
-    );
+    });
     return {
       ok: true,
       integration: updated,
@@ -300,78 +329,70 @@ export async function runIntegrationLifecycleAction(
     };
   }
 
-  // Para 'test', 'activate' ou 'reactivate': valida acesso real à Google Sheets API
-  const check = await verifyGoogleSheetAccess(
-    current.spreadsheet_id,
-    current.sheet_name
-  );
-
-  if (!check.configured) {
-    const updated: SheetIntegrationConfig = {
-      ...current,
-      integration_status: 'nao_configurada',
-      last_error: check.message,
-      updated_at: now,
-    };
-    await db.setDocument(
-      docPath,
-      updated as unknown as Record<string, unknown>,
-      idToken
-    );
-    return {
-      ok: false,
-      integration: updated,
-      message: check.message,
-    };
+  if (action === 'activate' && current.integration_status === 'ativa') {
+    return { ok: true, integration: current, message: 'A integração já está ativa.' };
+  }
+  if (action === 'reactivate' && current.integration_status !== 'desativada') {
+    throw new AuthHttpError(400, 'INVALID_TRANSITION', 'Somente integrações desativadas podem ser reativadas.');
   }
 
-  if (!check.ok) {
-    const updated: SheetIntegrationConfig = {
+  // 'test', 'activate', 'reactivate': validação REAL na Google Sheets API (leitura + escrita não destrutiva)
+  const check = await checkAccess(current.spreadsheet_id, current.sheet_name, {
+    writeTestColumn: writeTestColumnFor(current),
+  });
+
+  if (!check.configured || !check.ok) {
+    // Teste manual de uma integração ativa/desativada não altera o status (só registra o erro);
+    // falha ao ativar/reativar marca erro de conexão.
+    const keepStatus =
+      action === 'test' &&
+      (current.integration_status === 'ativa' || current.integration_status === 'desativada');
+    const updated = await persist({
       ...current,
-      integration_status: 'erro_de_conexao',
+      integration_status: keepStatus
+        ? current.integration_status
+        : check.configured
+        ? 'erro_de_conexao'
+        : 'nao_configurada',
       last_error: check.message,
       updated_at: now,
-    };
-    await db.setDocument(
-      docPath,
-      updated as unknown as Record<string, unknown>,
-      idToken
-    );
-    return {
-      ok: false,
-      integration: updated,
-      message: check.message,
-    };
+    });
+    return { ok: false, integration: updated, message: check.message, check };
   }
 
-  const nextStatus: IntegrationStatus =
-    action === 'activate' || action === 'reactivate'
-      ? 'ativa'
-      : current.integration_status === 'desativada'
-      ? 'desativada'
-      : 'ativa';
+  let nextStatus: IntegrationStatus = current.integration_status;
+  let activeSince = current.active_since ?? null;
+  if (action === 'activate' || action === 'reactivate') {
+    nextStatus = 'ativa';
+    // Somente envios posteriores à (re)ativação são sincronizados/reenviados.
+    activeSince = now;
+  } else if (
+    current.integration_status === 'erro_de_conexao' ||
+    current.integration_status === 'nao_configurada'
+  ) {
+    // "Testar conexão" não ativa a integração: exige o clique explícito em "Ativar".
+    nextStatus = 'aguardando_validacao';
+  }
 
-  const updated: SheetIntegrationConfig = {
+  const updated = await persist({
     ...current,
     integration_status: nextStatus,
+    active_since: activeSince,
     last_validated_at: now,
     last_error: null,
-    reactivated_at:
-      action === 'reactivate' ? now : current.reactivated_at ?? null,
+    reactivated_at: action === 'reactivate' ? now : current.reactivated_at ?? null,
     updated_at: now,
-  };
-  await db.setDocument(
-    docPath,
-    updated as unknown as Record<string, unknown>,
-    idToken
-  );
+  });
 
   return {
     ok: true,
     integration: updated,
+    check,
     message:
       action === 'reactivate'
-        ? 'Integração reativada após validação real. Somente os novos envios serão sincronizados.'
+        ? `${check.message} Integração reativada: somente os novos envios serão sincronizados.`
+        : action === 'activate'
+        ? `${check.message} Integração ativa: novos envios serão sincronizados automaticamente.`
         : check.message,
   };
 }

@@ -31,6 +31,7 @@ interface MovimentoConfirmModalProps {
   dataFormatadaBr: string;
   totalAtendimentos: number;
   noShowDisplay: string;
+  isSubmitting?: boolean;
 }
 
 function toIntDisplay(raw: string): number {
@@ -47,6 +48,7 @@ export default function MovimentoConfirmModal({
   dataFormatadaBr,
   totalAtendimentos,
   noShowDisplay,
+  isSubmitting = false,
 }: MovimentoConfirmModalProps) {
   const modalBg = useColorModeValue('#FFFFFF', '#17243A');
   const boxBg = useColorModeValue('#F4F7FD', '#101B2E');
@@ -169,6 +171,7 @@ export default function MovimentoConfirmModal({
             color="white"
             _hover={{ bg: '#11469A' }}
             borderRadius="lg"
+            isLoading={isSubmitting}
             onClick={onConfirm}
           >
             Confirmar envio

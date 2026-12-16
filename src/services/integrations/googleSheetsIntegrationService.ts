@@ -5,8 +5,7 @@ import type {
   SheetIntegrationConfig,
 } from '@/src/types/integrations';
 import type { MovementRecord } from '@/src/types/movements';
-import { formatMovementBrDate, formatNoShowText } from '@/src/services/movements/movementRepository';
-import { ESTICA_FIELD_CATALOG } from './spreadsheetUtils';
+import { formatNoShowText } from '@/src/services/movements/movementRepository';
 
 export interface MappedSheetCell {
   columnLetter: string;
@@ -35,12 +34,21 @@ export function extractConfiguredFields(
   return Object.keys(integration.field_mapping) as EsticaFieldKey[];
 }
 
+/**
+ * Neutraliza injeção de fórmula: textos digitados pelo usuário que começam com
+ * = + - @ seriam interpretados como fórmula (USER_ENTERED). Prefixo ' força texto.
+ */
+export function sanitizeSheetText(value: string): string {
+  return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+}
+
 export function movementToFieldValues(
   movement: MovementRecord
 ): Partial<Record<EsticaFieldKey, string | number>> {
   return {
-    unidade: `${movement.unidade_nome} (${movement.unidade_id})`,
-    data: formatMovementBrDate(movement.data_movimento),
+    unidade: sanitizeSheetText(`${movement.unidade_nome} (${movement.unidade_id})`),
+    // ISO (AAAA-MM-DD) é interpretado como data em qualquer localidade da planilha
+    data: movement.data_movimento,
     periodo: movement.periodo,
     movimento_id: movement.movement_id,
     sessoes_25_min: movement.sessoes_25,
@@ -50,8 +58,11 @@ export function movementToFieldValues(
     faltas_clientes: movement.faltas_clientes,
     cancelamentos: movement.cancelamentos,
     total_atendimentos: movement.total_atendimentos,
-    no_show_experimental: formatNoShowText(movement.no_show_percentual),
-    observacoes: movement.observacoes || '',
+    no_show_experimental:
+      movement.no_show_percentual === null || movement.no_show_percentual === undefined
+        ? ''
+        : formatNoShowText(movement.no_show_percentual),
+    observacoes: sanitizeSheetText(movement.observacoes || ''),
   };
 }
 
@@ -68,14 +79,12 @@ export function buildMappedRowPayload(
   for (const [key, mapping] of Object.entries(integration.field_mapping)) {
     if (!mapping || !mapping.column_letter) continue;
     const fieldKey = key as EsticaFieldKey;
-    const fallbackSample =
-      ESTICA_FIELD_CATALOG.find((item) => item.key === fieldKey)?.sampleValue ?? '';
-
     cells.push({
       columnLetter: mapping.column_letter,
       fieldKey,
       sheetHeader: mapping.sheet_header,
-      value: record[fieldKey] ?? fallbackSample,
+      // Nunca grava valores de exemplo em planilha real
+      value: record[fieldKey] ?? '',
       preserveFormula: mapping.preserve_formula,
     });
   }

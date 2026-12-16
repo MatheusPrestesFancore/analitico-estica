@@ -29,8 +29,15 @@ export interface MovementRecord {
   total_atendimentos: number;
   no_show_percentual: number | null;
   status: MovimentoRecordStatus;
+  /** Autor original do movimento (preservado nas edições do rascunho). */
   responsavel_uid: string;
   responsavel_email: string;
+  /** Último usuário que gravou o registro. */
+  updated_by_uid?: string;
+  updated_by_email?: string;
+  /** Momento e autor do envio definitivo (status Enviado). */
+  enviado_at?: string | null;
+  enviado_by_uid?: string | null;
   revisao: number;
   created_at: string;
   updated_at: string;

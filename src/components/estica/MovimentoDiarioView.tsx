@@ -1,7 +1,7 @@
 // src/components/estica/MovimentoDiarioView.tsx
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -73,6 +73,8 @@ export default function MovimentoDiarioView() {
   } = useEsticaSession();
   const { isOpen, onOpen, onClose } = useDisclosure();
   const [submitting, setSubmitting] = useState(false);
+  // Trava síncrona contra clique duplo (o estado React só atualiza no próximo render)
+  const inFlightRef = useRef(false);
 
   const cardBg = useColorModeValue('#FFFFFF', '#17243A');
   const borderColor = useColorModeValue('#DFE6F0', '#30405C');
@@ -268,7 +270,8 @@ export default function MovimentoDiarioView() {
   };
 
   const handleSaveDraft = async () => {
-    if (isLockedSent || submitting) return;
+    if (isLockedSent || submitting || inFlightRef.current) return;
+    inFlightRef.current = true;
     setSubmitting(true);
     try {
       const result = await persistMovement('Rascunho');
@@ -300,15 +303,17 @@ export default function MovimentoDiarioView() {
         isClosable: true,
       });
     } finally {
+      inFlightRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleConfirmSend = async () => {
-    if (isLockedSent || submitting) {
-      onClose();
+    if (isLockedSent || submitting || inFlightRef.current) {
+      if (!inFlightRef.current) onClose();
       return;
     }
+    inFlightRef.current = true;
     setSubmitting(true);
     try {
       const result = await persistMovement('Enviado');
@@ -338,12 +343,15 @@ export default function MovimentoDiarioView() {
         title: `Movimento enviado (${result.record.movement_id})`,
         description: syncInfo?.triggered
           ? syncInfo.details
-          : 'Gravado no Cloud Firestore e bloqueado para edição no Histórico.',
+          : `Gravado no Cloud Firestore e bloqueado para edição no Histórico.${
+              syncInfo?.details ? ` ${syncInfo.details}` : ''
+            }`,
         status: syncInfo?.failed_count ? 'warning' : 'success',
         duration: 5500,
         isClosable: true,
       });
     } finally {
+      inFlightRef.current = false;
       setSubmitting(false);
     }
   };
@@ -695,7 +703,7 @@ export default function MovimentoDiarioView() {
                 _active={{ bg: '#0E3B82' }}
                 borderRadius="lg"
                 px={6}
-                isDisabled={isLockedSent || !displayedUnit}
+                isDisabled={isLockedSent || !displayedUnit || submitting}
                 onClick={onOpen}
               >
                 Enviar movimento →
@@ -769,6 +777,7 @@ export default function MovimentoDiarioView() {
         dataFormatadaBr={dataFormatadaBr}
         totalAtendimentos={totalAtendimentos}
         noShowDisplay={noShowDisplay}
+        isSubmitting={submitting}
       />
     </EsticaSidebarShell>
   );

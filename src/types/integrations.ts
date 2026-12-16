@@ -59,7 +59,10 @@ export interface SheetIntegrationConfig {
   created_at: string;
   updated_at: string;
   last_validated_at?: string | null;
+  /** Envios a partir deste instante são sincronizados (definido ao ativar/reativar). */
+  active_since?: string | null;
   last_sync_at?: string | null;
+  last_sync_status?: 'success' | 'error' | null;
   last_error?: string | null;
   deactivated_at?: string | null;
   deactivated_by?: string | null;

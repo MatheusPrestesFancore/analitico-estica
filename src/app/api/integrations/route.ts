@@ -13,6 +13,10 @@ import {
 import { isGoogleSheetsOAuthConfigured } from '@/src/services/integrations/googleSheetsApiClient';
 import type { IntegrationActionType } from '@/src/types/integrations';
 
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+export const maxDuration = 30;
+
 export async function GET(req: NextRequest) {
   try {
     const { session, idToken } = await requireAuthenticatedSession(req);
@@ -25,7 +29,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({
       integrations,
-      google_sheets_configured: isGoogleSheetsOAuthConfigured(),
+      google_sheets_configured: await isGoogleSheetsOAuthConfigured(),
     });
   } catch (err) {
     const mapped = handleAuthOrConfigError(err);
@@ -36,7 +40,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const { session, idToken } = await requireAuthenticatedSession(req);
-    const body = (await req.json()) as Partial<SaveIntegrationInput>;
+    const body = (await req.json().catch(() => ({}))) as Partial<SaveIntegrationInput>;
 
     const integration = await saveIntegrationForAdmin(
       {
@@ -57,7 +61,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       integration,
-      google_sheets_configured: isGoogleSheetsOAuthConfigured(),
+      google_sheets_configured: await isGoogleSheetsOAuthConfigured(),
     });
   } catch (err) {
     const mapped = handleAuthOrConfigError(err);
@@ -68,7 +72,7 @@ export async function POST(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   try {
     const { session, idToken } = await requireAuthenticatedSession(req);
-    const body = (await req.json()) as {
+    const body = (await req.json().catch(() => ({}))) as {
       integration_id?: string;
       action?: IntegrationActionType;
     };
@@ -96,7 +100,7 @@ export async function PATCH(req: NextRequest) {
 
     return NextResponse.json({
       ...result,
-      google_sheets_configured: isGoogleSheetsOAuthConfigured(),
+      google_sheets_configured: await isGoogleSheetsOAuthConfigured(),
     });
   } catch (err) {
     const mapped = handleAuthOrConfigError(err);

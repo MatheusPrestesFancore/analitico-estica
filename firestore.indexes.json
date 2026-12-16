@@ -1,6 +1,23 @@
 {
   "indexes": [
     {
+      "collectionGroup": "movements",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "unidade_id", "order": "ASCENDING" },
+        { "fieldPath": "data_movimento", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "movements",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "unidade_id", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "data_movimento", "order": "ASCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "integrations",
       "queryScope": "COLLECTION",
       "fields": [

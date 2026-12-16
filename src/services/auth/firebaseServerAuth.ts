@@ -1,6 +1,11 @@
 // src/services/auth/firebaseServerAuth.ts
 import type { NextRequest } from 'next/server';
-import { createRemoteJWKSet, decodeProtectedHeader, jwtVerify } from 'jose';
+import {
+  createRemoteJWKSet,
+  decodeProtectedHeader,
+  jwtVerify,
+  type JWTVerifyGetKey,
+} from 'jose';
 import {
   firestoreRestClient,
   FirestoreRestError,
@@ -19,7 +24,7 @@ const FIREBASE_JWKS_URL = new URL(
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com'
 );
 
-const firebaseJwks = createRemoteJWKSet(FIREBASE_JWKS_URL);
+const firebaseJwks: JWTVerifyGetKey = createRemoteJWKSet(FIREBASE_JWKS_URL);
 
 export class AuthHttpError extends Error {
   statusCode: number;
@@ -58,7 +63,8 @@ export interface ServerAuthDeps {
  */
 export async function verifyFirebaseIdTokenWithPublicKeys(
   idToken: string,
-  projectIdOverride?: string
+  projectIdOverride?: string,
+  keySet: JWTVerifyGetKey = firebaseJwks
 ): Promise<{ uid: string; email?: string }> {
   const projectId = projectIdOverride ?? getFirebaseProjectId();
   const expectedIssuer = `https://securetoken.google.com/${projectId}`;
@@ -120,7 +126,7 @@ export async function verifyFirebaseIdTokenWithPublicKeys(
   }
 
   try {
-    const { payload } = await jwtVerify(idToken, firebaseJwks, {
+    const { payload } = await jwtVerify(idToken, keySet, {
       algorithms: ['RS256'],
       issuer: expectedIssuer,
       audience: projectId,
@@ -174,7 +180,8 @@ export async function verifyFirebaseIdTokenWithPublicKeys(
 
 function mapUnitDoc(id: string, data: Record<string, unknown>): EsticaUnitRecord {
   return {
-    unidade_id: String(data.unidade_id || id),
+    // O ID do documento é a chave canônica (é o que as regras do Firestore consultam).
+    unidade_id: String(id || data.unidade_id),
     nome_unidade: String(data.nome_unidade || data.nome || ''),
     cidade: String(data.cidade || ''),
     uf: String(data.uf || ''),
@@ -285,18 +292,30 @@ export async function resolveUserAndUnitsByUid(
     };
   }
 
-  // Perfil admin: consulta todas as unidades ativas autorizadas via API REST
-  const unitRows = await db.runQuery<Record<string, unknown>>(
-    'units',
-    [{ field: 'active', op: 'EQUAL', value: true }],
-    idToken
-  );
-
-  let authorizedUnits = unitRows.map((row) => mapUnitDoc(row.id, row.data));
-
+  // Perfil admin. Quando authorized_unidade_ids existe, o admin é restrito a essas
+  // unidades (as regras do Firestore negam a listagem geral de units para ele):
+  // cada unidade é lida individualmente. Sem a lista, consulta todas as unidades ativas.
+  let authorizedUnits: EsticaUnitRecord[];
   if (authorizedIds && authorizedIds.length > 0) {
-    const allowedSet = new Set(authorizedIds);
-    authorizedUnits = authorizedUnits.filter((u) => allowedSet.has(u.unidade_id));
+    const uniqueIds = Array.from(new Set(authorizedIds));
+    const snaps = await Promise.all(
+      uniqueIds.map((id) =>
+        db
+          .getDocument<Record<string, unknown>>(`units/${id}`, idToken)
+          .catch(() => ({ id, exists: false, data: null }))
+      )
+    );
+    authorizedUnits = snaps
+      .filter((s) => s.exists && s.data)
+      .map((s) => mapUnitDoc(s.id, s.data as Record<string, unknown>))
+      .filter((u) => u.active);
+  } else {
+    const unitRows = await db.runQuery<Record<string, unknown>>(
+      'units',
+      [{ field: 'active', op: 'EQUAL', value: true }],
+      idToken
+    );
+    authorizedUnits = unitRows.map((row) => mapUnitDoc(row.id, row.data));
   }
 
   authorizedUnits.sort((a, b) => a.nome_unidade.localeCompare(b.nome_unidade));
@@ -311,8 +330,19 @@ export async function resolveUserAndUnitsByUid(
     user: userRecord,
     unit: primaryUnit,
     authorized_units: authorizedUnits,
+    admin_restricted: Boolean(authorizedIds && authorizedIds.length > 0),
     auth_mode: 'firebase_auth',
   };
+}
+
+export function requireAdminSession(session: AuthenticatedEsticaSession): void {
+  if (session.user.role !== 'admin') {
+    throw new AuthHttpError(
+      403,
+      'ADMIN_REQUIRED',
+      'Acesso restrito aos administradores da franqueadora.'
+    );
+  }
 }
 
 export async function requireAuthenticatedSession(
@@ -361,6 +391,13 @@ export function handleAuthOrConfigError(err: unknown): {
     return {
       status: err.statusCode,
       body: { error: err.message, code: err.code },
+    };
+  }
+  const named = err as { name?: string; code?: string; message?: string };
+  if (named?.name === 'ServiceIdentityError' || named?.name === 'GoogleOAuthError') {
+    return {
+      status: 503,
+      body: { error: named.message, code: named.code },
     };
   }
   console.error('Erro inesperado no backend:', err);

@@ -7,6 +7,9 @@ import {
 import { calculateIndicadoresFromFirestore } from '@/src/services/movements/firestoreMovementService';
 import type { MovimentoPeriodo } from '@/src/types/movements';
 
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
 export async function GET(req: NextRequest) {
   try {
     const { session, idToken } = await requireAuthenticatedSession(req);

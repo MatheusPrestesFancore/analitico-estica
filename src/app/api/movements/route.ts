@@ -11,6 +11,11 @@ import {
 } from '@/src/services/movements/firestoreMovementService';
 import type { MovimentoPeriodo, SaveMovementInput } from '@/src/types/movements';
 
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+// Envio inclui sincronização com Google Sheets
+export const maxDuration = 30;
+
 export async function GET(req: NextRequest) {
   try {
     const { session, idToken } = await requireAuthenticatedSession(req);
@@ -57,20 +62,28 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const { session, idToken } = await requireAuthenticatedSession(req);
-    const body = (await req.json()) as Partial<SaveMovementInput>;
+    let body: Partial<SaveMovementInput>;
+    try {
+      body = (await req.json()) as Partial<SaveMovementInput>;
+    } catch {
+      return NextResponse.json(
+        { error: 'Corpo da requisição inválido.', code: 'INVALID_BODY' },
+        { status: 400 }
+      );
+    }
 
     const result = await saveMovementTransactional(
       {
-        movement_id: body.movement_id ?? null,
+        movement_id: typeof body.movement_id === 'string' ? body.movement_id : null,
         unidade_id: String(body.unidade_id ?? ''),
         data_movimento: String(body.data_movimento ?? ''),
         periodo: body.periodo as MovimentoPeriodo,
-        sessoes_25: Number(body.sessoes_25 ?? 0),
-        sessoes_50: Number(body.sessoes_50 ?? 0),
-        sessoes_experimentais: Number(body.sessoes_experimentais ?? 0),
-        faltas_experimentais: Number(body.faltas_experimentais ?? 0),
-        faltas_clientes: Number(body.faltas_clientes ?? 0),
-        cancelamentos: Number(body.cancelamentos ?? 0),
+        sessoes_25: (body.sessoes_25 ?? 0) as number,
+        sessoes_50: (body.sessoes_50 ?? 0) as number,
+        sessoes_experimentais: (body.sessoes_experimentais ?? 0) as number,
+        faltas_experimentais: (body.faltas_experimentais ?? 0) as number,
+        faltas_clientes: (body.faltas_clientes ?? 0) as number,
+        cancelamentos: (body.cancelamentos ?? 0) as number,
         observacoes: String(body.observacoes ?? ''),
         status: body.status === 'Enviado' ? 'Enviado' : 'Rascunho',
       },

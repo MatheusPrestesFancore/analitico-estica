@@ -5,7 +5,10 @@
   "scripts": {
     "dev": "next dev --turbopack",
     "build": "next build --turbopack",
-    "start": "next start"
+    "start": "next start",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "vitest run",
+    "test:rules": "firebase emulators:exec --only firestore,auth --project demo-analito-estica \"vitest run --config vitest.rules.config.mts\""
   },
   "dependencies": {
     "@chakra-ui/icons": "^2.1.1",
@@ -21,11 +24,17 @@
     "react-dom": "^19.2.4"
   },
   "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.2",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "firebase-tools": "^15.40.0",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^3.2.7"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

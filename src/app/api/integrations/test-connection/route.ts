@@ -9,6 +9,10 @@ import { runIntegrationLifecycleAction } from '@/src/services/integrations/fires
 import { verifyGoogleSheetAccess } from '@/src/services/integrations/googleSheetsApiClient';
 import { extractSpreadsheetId } from '@/src/services/integrations/spreadsheetUtils';
 
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+export const maxDuration = 30;
+
 export async function POST(req: NextRequest) {
   try {
     const { session, idToken } = await requireAuthenticatedSession(req);
@@ -20,7 +24,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = (await req.json()) as {
+    const body = (await req.json().catch(() => ({}))) as {
       integration_id?: string;
       spreadsheet_url?: string;
       spreadsheet_id?: string;

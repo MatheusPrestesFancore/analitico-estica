@@ -1,150 +1,291 @@
 rules_version = '2';
 
-// Regras de segurança do Cloud Firestore — Analítico Estica
-// Baseadas estritamente em Firebase Authentication + perfil ativo em users/{uid}.
-// Nenhum acesso público é permitido.
+// Regras de segurança do Cloud Firestore — Analítico Estica (projeto analito-estica)
+//
+// Princípios:
+//  * Negação por padrão. Nenhum acesso público.
+//  * Perfil obrigatório em users/{uid} com active == true. Nenhum cliente grava users/units.
+//  * Isolamento por unidade: franqueado só acessa a própria unidade (users/{uid}.unidade_id).
+//  * Administrador: todas as unidades, ou somente authorized_unidade_ids quando a lista existir.
+//  * Movimento enviado (status 'Enviado') é imutável e não pode ser excluído.
+//  * Duplicidade impedida por movement_locks/{unidade_id__data__periodo}: cada trava aponta
+//    para exatamente um movimento e cada movimento precisa da trava do seu slot na MESMA
+//    gravação atômica (validado com getAfter()/existsAfter()).
+//  * Identidade de serviço (role 'sync_service', usada apenas pelo backend da Vercel) lê
+//    integrações/movimentos para sincronizar o Google Sheets e grava logs; não grava movimentos.
+//
+// Restrição de modelagem: unidade_id não pode conter "__" (separador das travas).
 service cloud.firestore {
   match /databases/{database}/documents {
-    function isSignedIn() {
+
+    // ---------- Identidade ----------
+    function signedIn() {
       return request.auth != null;
     }
 
-    function userDocPath() {
+    function userPath() {
       return /databases/$(database)/documents/users/$(request.auth.uid);
     }
 
-    function hasUserDoc() {
-      return isSignedIn() && exists(userDocPath());
-    }
-
-    function userData() {
-      return get(userDocPath()).data;
+    function profile() {
+      return get(userPath()).data;
     }
 
     function isActiveUser() {
-      return hasUserDoc() && userData().active == true;
+      return signedIn() && exists(userPath()) && profile().get('active', false) == true;
     }
 
     function isAdmin() {
-      return isActiveUser() && userData().role == 'admin';
+      return isActiveUser() && profile().get('role', '') == 'admin';
+    }
+
+    function isSyncService() {
+      return isActiveUser() && profile().get('role', '') == 'sync_service';
     }
 
     function isFranqueado() {
       return isActiveUser()
-        && userData().role == 'franqueado'
-        && userData().unidade_id is string;
+        && profile().get('role', '') == 'franqueado'
+        && profile().get('unidade_id', null) is string;
     }
 
-    function userUnitId() {
-      return userData().unidade_id;
+    function adminRestricted() {
+      return profile().get('authorized_unidade_ids', null) is list
+        && profile().authorized_unidade_ids.size() > 0;
+    }
+
+    function isFullAdmin() {
+      return isAdmin() && !adminRestricted();
+    }
+
+    // ---------- Unidades ----------
+    function unitPath(unitId) {
+      return /databases/$(database)/documents/units/$(unitId);
     }
 
     function unitActive(unitId) {
       return unitId is string
-        && exists(/databases/$(database)/documents/units/$(unitId))
-        && get(/databases/$(database)/documents/units/$(unitId)).data.active == true;
+        && exists(unitPath(unitId))
+        && get(unitPath(unitId)).data.get('active', false) == true;
     }
 
-    function isValidMovementPayload(movementId) {
-      return request.resource.data.movement_id == movementId
-        && request.resource.data.responsavel_uid == request.auth.uid
-        && request.resource.data.status in ['Rascunho', 'Enviado']
-        && request.resource.data.periodo in ['Matutino', 'Vespertino']
-        && request.resource.data.sessoes_25 is int
-        && request.resource.data.sessoes_25 >= 0
-        && request.resource.data.sessoes_50 is int
-        && request.resource.data.sessoes_50 >= 0
-        && request.resource.data.sessoes_experimentais is int
-        && request.resource.data.sessoes_experimentais >= 0
-        && request.resource.data.faltas_experimentais is int
-        && request.resource.data.faltas_experimentais >= 0
-        && request.resource.data.faltas_clientes is int
-        && request.resource.data.faltas_clientes >= 0
-        && request.resource.data.cancelamentos is int
-        && request.resource.data.cancelamentos >= 0;
+    function adminCanAccessUnit(unitId) {
+      return isAdmin() && (!adminRestricted() || unitId in profile().authorized_unidade_ids);
     }
 
-    function isAuthorizedUnitWrite(unitId) {
-      return (isAdmin() && unitActive(unitId))
-        || (isFranqueado() && unitId == userUnitId() && unitActive(userUnitId()));
+    function isOwnUnit(unitId) {
+      return isFranqueado() && profile().unidade_id == unitId;
     }
 
-    // Usuários: consulta própria (ou admin); criação/edição bloqueadas no cliente/navegador
+    // Leitura de dados operacionais da unidade (Histórico/Indicadores)
+    function canReadUnitData(unitId) {
+      return adminCanAccessUnit(unitId) || (isOwnUnit(unitId) && unitActive(unitId));
+    }
+
+    // Gravação de movimentos: unidade ativa + vínculo autorizado
+    function canWriteUnitData(unitId) {
+      return unitActive(unitId) && (adminCanAccessUnit(unitId) || isOwnUnit(unitId));
+    }
+
+    // ---------- Movimentos e travas ----------
+    function slotId(d) {
+      return d.unidade_id + '__' + d.data_movimento + '__' + d.periodo;
+    }
+
+    function lockPath(lockId) {
+      return /databases/$(database)/documents/movement_locks/$(lockId);
+    }
+
+    function movementPath(movementId) {
+      return /databases/$(database)/documents/movements/$(movementId);
+    }
+
+    function nonNegInt(v) {
+      return v is int && v >= 0 && v <= 100000;
+    }
+
+    function optionalString(d, key) {
+      return !(key in d) || d[key] == null || d[key] is string;
+    }
+
+    function validMovementPayload(movementId) {
+      let d = request.resource.data;
+      return d.keys().hasOnly([
+          'movement_id', 'unidade_id', 'unidade_nome', 'data_movimento', 'periodo',
+          'sessoes_25', 'sessoes_50', 'sessoes_experimentais', 'faltas_experimentais',
+          'faltas_clientes', 'cancelamentos', 'observacoes', 'total_atendimentos',
+          'no_show_percentual', 'status', 'responsavel_uid', 'responsavel_email',
+          'updated_by_uid', 'updated_by_email', 'enviado_at', 'enviado_by_uid',
+          'revisao', 'created_at', 'updated_at'
+        ])
+        && d.keys().hasAll([
+          'movement_id', 'unidade_id', 'data_movimento', 'periodo', 'sessoes_25',
+          'sessoes_50', 'sessoes_experimentais', 'faltas_experimentais',
+          'faltas_clientes', 'cancelamentos', 'total_atendimentos', 'status',
+          'responsavel_uid', 'revisao', 'updated_by_uid', 'updated_at'
+        ])
+        && d.movement_id == movementId
+        && d.unidade_id is string
+        && !d.unidade_id.matches('.*__.*')
+        && d.data_movimento is string
+        && d.data_movimento.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && d.periodo in ['Matutino', 'Vespertino']
+        && d.status in ['Rascunho', 'Enviado']
+        && nonNegInt(d.sessoes_25)
+        && nonNegInt(d.sessoes_50)
+        && nonNegInt(d.sessoes_experimentais)
+        && nonNegInt(d.faltas_experimentais)
+        && nonNegInt(d.faltas_clientes)
+        && nonNegInt(d.cancelamentos)
+        && d.total_atendimentos == d.sessoes_25 + d.sessoes_50 + d.sessoes_experimentais
+        && (d.get('no_show_percentual', null) == null || d.no_show_percentual is number)
+        && (d.get('observacoes', '') is string && d.get('observacoes', '').size() <= 2000)
+        && optionalString(d, 'unidade_nome')
+        && optionalString(d, 'responsavel_email')
+        && optionalString(d, 'updated_by_email')
+        && d.revisao is int
+        && d.updated_by_uid == request.auth.uid
+        && d.updated_at is string
+        && (d.status == 'Rascunho'
+            || (d.get('enviado_by_uid', null) == request.auth.uid && d.get('enviado_at', null) is string));
+    }
+
+    // A trava do slot do movimento precisa, DEPOIS da gravação, apontar para este
+    // movimento e ter o mesmo status (gravação atômica movimento + trava).
+    function lockBoundAfter(movementId) {
+      let d = request.resource.data;
+      let lk = getAfter(lockPath(slotId(d))).data;
+      return lk.movement_id == movementId && lk.status == d.status;
+    }
+
+    function validLockPayload(lockId) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['movement_id', 'unidade_id', 'data_movimento', 'periodo', 'status', 'updated_at'])
+        && d.movement_id is string
+        && d.status in ['Rascunho', 'Enviado']
+        && lockId == slotId(d);
+    }
+
+    // O movimento referenciado pela trava precisa, DEPOIS da gravação, ocupar exatamente este slot.
+    function movementBoundAfter(lockId) {
+      let d = request.resource.data;
+      let m = getAfter(movementPath(d.movement_id)).data;
+      return m.movement_id == d.movement_id
+        && m.unidade_id == d.unidade_id
+        && slotId(m) == lockId
+        && m.status == d.status;
+    }
+
+    // ---------- Coleções ----------
+
+    // Perfis: leitura própria (ou admin). Nenhuma gravação pelo cliente: role, active e
+    // unidade_id só são alterados no Console/Admin. Impede autopromoção.
     match /users/{userId} {
-      allow get: if isSignedIn() && (request.auth.uid == userId || isAdmin());
-      allow list: if isAdmin();
+      allow get: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isFullAdmin();
       allow create, update, delete: if false;
     }
 
-    // Unidades: admin lê todas; franqueado lê somente sua unidade vinculada
+    // Unidades: somente leitura. Franqueado lê a própria (mesmo inativa, para receber o aviso).
     match /units/{unitId} {
-      allow get: if isSignedIn() && (isAdmin() || (isActiveUser() && userUnitId() == unitId));
-      allow list: if isAdmin();
+      allow get: if adminCanAccessUnit(unitId) || isOwnUnit(unitId) || isSyncService();
+      allow list: if isFullAdmin() || isSyncService();
       allow create, update, delete: if false;
     }
 
-    // Movimentos: isolamento por unidade, bloqueio de edição após Enviado e bloqueio de exclusão
     match /movements/{movementId} {
-      allow read: if isAdmin()
-        || (isFranqueado() && unitActive(userUnitId()) && resource.data.unidade_id == userUnitId());
+      allow read: if canReadUnitData(resource.data.unidade_id) || isSyncService();
 
-      allow create: if isActiveUser()
-        && isValidMovementPayload(movementId)
-        && isAuthorizedUnitWrite(request.resource.data.unidade_id);
+      // Criação: payload válido, unidade autorizada, responsável = autor, trava do slot
+      // inexistente antes e criada na mesma gravação apontando para este movimento.
+      allow create: if validMovementPayload(movementId)
+        && canWriteUnitData(request.resource.data.unidade_id)
+        && request.resource.data.responsavel_uid == request.auth.uid
+        && request.resource.data.revisao == 1
+        && request.resource.data.created_at is string
+        && !exists(lockPath(slotId(request.resource.data)))
+        && lockBoundAfter(movementId);
 
-      allow update: if isActiveUser()
-        && resource.data.status == 'Rascunho'
-        && request.resource.data.movement_id == resource.data.movement_id
+      // Edição: somente Rascunho; unidade, responsável e criação preservados; revisão +1;
+      // trava do novo slot vinculada; ao trocar de slot a trava antiga deve ser liberada.
+      allow update: if resource.data.status == 'Rascunho'
+        && validMovementPayload(movementId)
+        && canWriteUnitData(resource.data.unidade_id)
         && request.resource.data.unidade_id == resource.data.unidade_id
-        && isValidMovementPayload(movementId)
-        && isAuthorizedUnitWrite(request.resource.data.unidade_id);
+        && request.resource.data.responsavel_uid == resource.data.responsavel_uid
+        && request.resource.data.get('responsavel_email', null) == resource.data.get('responsavel_email', null)
+        && request.resource.data.get('created_at', null) == resource.data.get('created_at', null)
+        && request.resource.data.revisao == resource.data.revisao + 1
+        && lockBoundAfter(movementId)
+        && (slotId(request.resource.data) == slotId(resource.data)
+            || !existsAfter(lockPath(slotId(resource.data))));
 
       allow delete: if false;
     }
 
-    // Travas atômicas anti-duplicidade (unidade_id__data_movimento__periodo)
     match /movement_locks/{lockId} {
-      allow get: if isAdmin()
-        || (isFranqueado() && unitActive(userUnitId()) && (resource == null || resource.data.unidade_id == userUnitId()));
-      allow list: if isAdmin();
+      // get por ID (inclusive inexistente) apenas para a unidade codificada no próprio ID
+      allow get: if canReadUnitData(lockId.split('__')[0]) || isSyncService();
+      allow list: if isFullAdmin();
 
-      allow create: if isActiveUser()
-        && lockId == (request.resource.data.unidade_id + '__' + request.resource.data.data_movimento + '__' + request.resource.data.periodo)
-        && request.resource.data.status in ['Rascunho', 'Enviado']
-        && isAuthorizedUnitWrite(request.resource.data.unidade_id);
+      allow create: if validLockPayload(lockId)
+        && canWriteUnitData(request.resource.data.unidade_id)
+        && movementBoundAfter(lockId);
 
-      allow update: if isActiveUser()
-        && resource.data.status == 'Rascunho'
+      // Trava 'Enviado' é definitiva; trava de Rascunho só muda de status junto com o movimento.
+      allow update: if resource.data.status == 'Rascunho'
+        && validLockPayload(lockId)
         && request.resource.data.movement_id == resource.data.movement_id
-        && lockId == (request.resource.data.unidade_id + '__' + request.resource.data.data_movimento + '__' + request.resource.data.periodo)
-        && request.resource.data.status in ['Rascunho', 'Enviado']
-        && isAuthorizedUnitWrite(request.resource.data.unidade_id);
+        && canWriteUnitData(request.resource.data.unidade_id)
+        && movementBoundAfter(lockId);
 
-      allow delete: if isActiveUser()
-        && resource.data.status == 'Rascunho'
-        && (isAdmin() || (isFranqueado() && resource.data.unidade_id == userUnitId()));
+      // Liberação de slot: somente trava de Rascunho e somente quando o próprio movimento,
+      // na mesma gravação, passa a ocupar outro slot.
+      allow delete: if resource.data.status == 'Rascunho'
+        && canWriteUnitData(resource.data.unidade_id)
+        && slotId(getAfter(movementPath(resource.data.movement_id)).data) != lockId;
     }
 
-    // Integrações: acesso exclusivo de administradores; sem exclusão física
+    // Integrações Google Sheets: configuração exclusiva de administradores autorizados.
+    // A identidade de serviço apenas lê e registra o resultado da última sincronização.
     match /integrations/{integrationId} {
-      allow read: if isAdmin();
-      allow create: if isAdmin()
-        && request.resource.data.integration_id == integrationId
-        && unitActive(request.resource.data.unidade_id);
-      allow update: if isAdmin()
-        && resource.data.integration_status != 'desvinculada'
-        && request.resource.data.integration_id == resource.data.integration_id
-        && request.resource.data.unidade_id == resource.data.unidade_id;
+      allow read: if adminCanAccessUnit(resource.data.unidade_id) || isSyncService();
+
+      allow create: if adminCanAccessUnit(request.resource.data.unidade_id)
+        && unitActive(request.resource.data.unidade_id)
+        && request.resource.data.integration_id == integrationId;
+
+      allow update: if (adminCanAccessUnit(resource.data.unidade_id)
+          && resource.data.integration_status != 'desvinculada'
+          && request.resource.data.integration_id == resource.data.integration_id
+          && request.resource.data.unidade_id == resource.data.unidade_id)
+        || (isSyncService()
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['last_sync_at', 'last_error', 'last_sync_status']));
+
       allow delete: if false;
     }
 
-    // Logs de sincronização: somente leitura admin; gravação protegida até configuração OAuth de servidor
-    match /integration_sync_logs/{syncId} {
-      allow read: if isAdmin();
-      allow write: if false;
+    // Logs de sincronização: somente a identidade de serviço cria; ninguém altera ou exclui.
+    match /integration_sync_logs/{logId} {
+      allow read: if adminCanAccessUnit(resource.data.unidade_id) || isSyncService();
+      allow create: if isSyncService();
+      allow update, delete: if false;
     }
 
-    // Bloqueio padrão para qualquer outra coleção
+    // Estado por (integração, movimento): impede linha duplicada e controla reenvios.
+    match /integration_sync_state/{stateId} {
+      allow read: if adminCanAccessUnit(resource.data.unidade_id) || isSyncService();
+      allow create, update: if isSyncService();
+      allow delete: if false;
+    }
+
+    // Credenciais OAuth (refresh token criptografado). Nunca legível por usuários.
+    match /system_config/{docId} {
+      allow read, write: if isSyncService();
+    }
+
+    // Bloqueio padrão para qualquer outra coleção (inclui coleções legadas do sistema de reservas)
     match /{document=**} {
       allow read, write: if false;
     }
