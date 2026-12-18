@@ -5,12 +5,21 @@ import type {
   IntegrationStatus,
   IntegrationSyncLog,
   SheetIntegrationConfig,
+  WeeklyConsolidation,
 } from '@/src/types/integrations';
 import type { MovementRecord } from '@/src/types/movements';
 import {
   buildMappedRowPayload,
   movementToFieldValues,
 } from './googleSheetsIntegrationService';
+import { normalizeHeaderText } from './spreadsheetUtils';
+import {
+  cellMatchesUnit,
+  consolidationToFieldValues,
+  findWeekRow,
+  sheetCellToIsoDate,
+  sheetCellToWeekNumber,
+} from './weeklyConsolidation';
 import {
   createAuthorizedOAuthClient,
   getActiveRefreshToken,
@@ -123,10 +132,13 @@ export async function verifyGoogleSheetAccess(
           valueRenderOption: 'FORMULA',
         });
         const value = current.data.values?.[0]?.[0] ?? '';
+        // Regrava exatamente o mesmo conteúdo: fórmula volta como fórmula (USER_ENTERED);
+        // texto e números voltam sem reinterpretação (RAW). Nenhum dado é alterado.
         await sheets.spreadsheets.values.update({
           spreadsheetId,
           range,
-          valueInputOption: 'USER_ENTERED',
+          valueInputOption:
+            typeof value === 'string' && value.startsWith('=') ? 'USER_ENTERED' : 'RAW',
           requestBody: { values: [[value]] },
         });
         writeTest = 'ok';
@@ -152,8 +164,8 @@ export async function verifyGoogleSheetAccess(
       write_test: writeTest,
       message:
         writeTest === 'ok'
-          ? `Conexão validada (leitura e escrita) na planilha "${title}", aba "${sheetName}".`
-          : `Conexão validada (leitura) na planilha "${title}", aba "${sheetName}".`,
+          ? `Conexão realizada com sucesso. Leitura e escrita validadas na planilha "${title}", aba "${sheetName}".`
+          : `Conexão realizada com sucesso (leitura) na planilha "${title}", aba "${sheetName}".`,
     };
   } catch (err) {
     return {
@@ -302,4 +314,202 @@ export async function syncMovementToGoogleSheet(
       error_message: describeGoogleError(err),
     };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Consolidado semanal (integration_type = indicadores_consolidados)
+// ---------------------------------------------------------------------------
+
+/** Linha do cabeçalho: procura nas primeiras linhas o cabeçalho configurado (ou "Semana") na coluna da semana. */
+function detectHeaderRow(semanaCol: unknown[], configuredHeader?: string): number {
+  const wanted = new Set(
+    [configuredHeader, 'Semana #', 'Semana', 'Nº Semana', 'N° Semana', 'Número da semana']
+      .filter((h): h is string => Boolean(h && h.trim()))
+      .map((h) => normalizeHeaderText(h))
+  );
+  for (let i = 0; i < Math.min(semanaCol.length, 10); i += 1) {
+    if (wanted.has(normalizeHeaderText(semanaCol[i]))) return i + 1;
+  }
+  return 1;
+}
+
+/**
+ * Grava o consolidado semanal de uma unidade em UMA linha da aba configurada:
+ *  1. lê as colunas mapeadas de Semana #, Data Final, Período e (se houver) Unidade;
+ *  2. localiza a linha da semana (Data Final = domingo; ou Semana # + Período quando
+ *     a Data Final ainda está vazia; ou a linha registrada da sincronização anterior);
+ *  3. se não existir, reserva uma linha nova com values.append SOMENTE na coluna Semana #;
+ *  4. atualiza apenas as células mapeadas dessa linha, nunca a linha inteira, e nunca
+ *     uma célula que contenha fórmula.
+ * Colunas não mapeadas (Investimento, Vendas, Faturamento, fórmulas etc.) não são lidas
+ * para escrita nem recebem valores — nem vazio, nem zero.
+ */
+export async function syncWeeklyConsolidationToGoogleSheet(
+  integration: SheetIntegrationConfig,
+  consolidation: WeeklyConsolidation,
+  client?: SheetsClient | null,
+  options: { knownRow?: number | null; triggerMovementId?: string } = {}
+): Promise<IntegrationSyncLog & { row_number?: number }> {
+  const now = new Date().toISOString();
+  const sync_id = `sync-${integration.integration_id}-${consolidation.week_key}-${Date.now()}-${randomBytes(3).toString('hex')}`;
+  const base = {
+    sync_id,
+    integration_id: integration.integration_id,
+    unidade_id: integration.unidade_id,
+    movement_id: options.triggerMovementId || consolidation.week_key,
+    week_key: consolidation.week_key,
+    executed_at: now,
+  };
+
+  if (integration.integration_status !== 'ativa') {
+    return {
+      ...base,
+      status: 'skipped_inactive',
+      operation: 'none',
+      error_message: `Integração com status "${integration.integration_status}" não sincroniza automaticamente.`,
+    };
+  }
+  if (consolidation.unidade_id !== integration.unidade_id) {
+    return { ...base, status: 'error', operation: 'none', error_message: 'Consolidado de outra unidade.' };
+  }
+
+  const sheets = client !== undefined ? client : await createSheetsOAuthClient();
+  if (!sheets) {
+    return {
+      ...base,
+      status: 'not_configured',
+      operation: 'none',
+      error_message: 'Autorização Google OAuth 2.0 ainda não configurada no backend.',
+    };
+  }
+
+  const map = integration.field_mapping;
+  const semanaCol = map.semana?.column_letter;
+  const dataFinalCol = map.data_final?.column_letter;
+  const periodoCol = map.periodo_semana?.column_letter;
+  const sessoesCol = map.sessoes_realizadas?.column_letter;
+  const unidadeCol = map.unidade?.column_letter;
+  if (!semanaCol || !dataFinalCol || !periodoCol || !sessoesCol) {
+    return {
+      ...base,
+      status: 'error',
+      operation: 'none',
+      error_message:
+        'Mapeie as colunas obrigatórias do consolidado semanal: Semana #, Período, Data Final e Sessões Realizadas.',
+    };
+  }
+
+  const tab = escapeSheetTitle(integration.sheet_name);
+  try {
+    const lookupCols = [semanaCol, dataFinalCol, periodoCol, ...(unidadeCol ? [unidadeCol] : [])];
+    const lookup = await sheets.spreadsheets.values.batchGet({
+      spreadsheetId: integration.spreadsheet_id,
+      ranges: lookupCols.map((c) => `${tab}!${c}:${c}`),
+      valueRenderOption: 'UNFORMATTED_VALUE',
+      majorDimension: 'COLUMNS',
+    });
+    const colValues = (i: number): unknown[] =>
+      (lookup.data.valueRanges?.[i]?.values?.[0] as unknown[] | undefined) ?? [];
+    const cols = {
+      semana: colValues(0),
+      dataFinal: colValues(1),
+      periodo: colValues(2),
+      unidade: unidadeCol ? colValues(3) : null,
+    };
+    const headerRow = detectHeaderRow(cols.semana, map.semana?.sheet_header);
+    const firstDataRow = headerRow + 1;
+
+    // 1) Data Final da semana (critério principal)
+    let rowNumber = findWeekRow(
+      { ...cols, semana: [], periodo: null },
+      consolidation,
+      firstDataRow
+    );
+    // 2) Linha reservada numa sincronização anterior (ex.: escrita interrompida)
+    if (!rowNumber && options.knownRow && options.knownRow >= firstDataRow) {
+      const i = options.knownRow - 1;
+      const df = sheetCellToIsoDate(cols.dataFinal[i]);
+      const unitCell = cols.unidade ? String(cols.unidade[i] ?? '').trim() : '';
+      const unitOk = !unitCell || cellMatchesUnit(unitCell, consolidation);
+      if (sheetCellToWeekNumber(cols.semana[i]) === consolidation.iso_week && (!df || df === consolidation.week_end) && unitOk) {
+        rowNumber = options.knownRow;
+      }
+    }
+    // 3) Semana # + Período (Data Final ainda vazia)
+    if (!rowNumber) {
+      rowNumber = findWeekRow(
+        {
+          ...cols,
+          // Período vazio também é aceito (linha reservada antes de concluir a escrita)
+          periodo: cols.periodo.map((p) =>
+            String(p ?? '').trim() ? p : consolidation.periodo_label
+          ),
+        },
+        consolidation,
+        firstDataRow
+      );
+    }
+
+    let operation: 'insert' | 'update' = 'update';
+    if (!rowNumber) {
+      const appendRes = await sheets.spreadsheets.values.append({
+        spreadsheetId: integration.spreadsheet_id,
+        range: `${tab}!${semanaCol}${firstDataRow}:${semanaCol}`,
+        valueInputOption: 'RAW',
+        insertDataOption: 'OVERWRITE',
+        includeValuesInResponse: false,
+        requestBody: { values: [[consolidation.iso_week]] },
+      });
+      const parsed = parseRowFromA1(appendRes.data.updates?.updatedRange);
+      if (!parsed) {
+        throw new Error('A API do Google Sheets não informou a linha reservada para a semana.');
+      }
+      rowNumber = parsed;
+      operation = 'insert';
+    }
+
+    const cells = buildMappedRowPayload(integration, consolidationToFieldValues(consolidation));
+    // Fórmulas nunca são sobrescritas no consolidado (preserva Média Geral e cálculos da franquia).
+    const current = await sheets.spreadsheets.values.batchGet({
+      spreadsheetId: integration.spreadsheet_id,
+      ranges: cells.map((c) => `${tab}!${c.columnLetter}${rowNumber}`),
+      valueRenderOption: 'FORMULA',
+    });
+    const formulaCols = new Set<string>();
+    (current.data.valueRanges ?? []).forEach((vr, i) => {
+      const v = vr.values?.[0]?.[0];
+      if (typeof v === 'string' && v.startsWith('=')) formulaCols.add(cells[i].columnLetter);
+    });
+
+    const data: sheets_v4.Schema$ValueRange[] = cells
+      .filter((c) => !formulaCols.has(c.columnLetter))
+      .map((c) => ({ range: `${tab}!${c.columnLetter}${rowNumber}`, values: [[c.value]] }));
+    if (data.length > 0) {
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId: integration.spreadsheet_id,
+        requestBody: { valueInputOption: 'USER_ENTERED', data },
+      });
+    }
+
+    return { ...base, status: 'success', operation, row_number: rowNumber };
+  } catch (err) {
+    return { ...base, status: 'error', operation: 'none', error_message: describeGoogleError(err) };
+  }
+}
+
+/** Lê as primeiras linhas da aba (cabeçalhos) para sugerir o mapeamento. Somente leitura. */
+export async function readSheetHeaderRows(
+  spreadsheetId: string,
+  sheetName: string,
+  client?: SheetsClient | null,
+  rows = 5
+): Promise<unknown[][]> {
+  const sheets = client !== undefined ? client : await createSheetsOAuthClient();
+  if (!sheets) return [];
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: `${escapeSheetTitle(sheetName)}!1:${rows}`,
+    valueRenderOption: 'FORMATTED_VALUE',
+  });
+  return (res.data.values ?? []) as unknown[][];
 }

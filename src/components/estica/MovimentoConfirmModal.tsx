@@ -32,6 +32,8 @@ interface MovimentoConfirmModalProps {
   totalAtendimentos: number;
   noShowDisplay: string;
   isSubmitting?: boolean;
+  /** true = unidade com integração ativa; false = sem integração ativa; null = ainda verificando. */
+  sheetsActive?: boolean | null;
 }
 
 function toIntDisplay(raw: string): number {
@@ -49,6 +51,7 @@ export default function MovimentoConfirmModal({
   totalAtendimentos,
   noShowDisplay,
   isSubmitting = false,
+  sheetsActive = null,
 }: MovimentoConfirmModalProps) {
   const modalBg = useColorModeValue('#FFFFFF', '#17243A');
   const boxBg = useColorModeValue('#F4F7FD', '#101B2E');
@@ -149,12 +152,15 @@ export default function MovimentoConfirmModal({
               </Box>
             )}
 
-            <Divider borderColor={borderColor} />
-
-            <Alert status="info" borderRadius="md" fontSize="xs">
-              <AlertIcon />
-              Modo demonstrativo: ainda não há armazenamento persistente nem envio real ao Google Sheets. Ao confirmar, o registro será marcado apenas nesta demonstração.
-            </Alert>
+            {sheetsActive === false && (
+              <>
+                <Divider borderColor={borderColor} />
+                <Alert status="info" borderRadius="md" fontSize="xs">
+                  <AlertIcon />
+                  Este movimento será salvo no sistema. A integração com o Google Sheets ainda não está ativa para esta unidade.
+                </Alert>
+              </>
+            )}
           </VStack>
         </ModalBody>
 

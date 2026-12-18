@@ -19,13 +19,15 @@ import {
   useColorModeValue,
   VStack,
 } from '@chakra-ui/react';
-import type { EsticaFieldKey, FieldMapping } from '@/src/types/integrations';
+import type { EsticaFieldKey, FieldMapping, IntegrationType } from '@/src/types/integrations';
 import {
-  ESTICA_FIELD_CATALOG,
+  findFieldDefinition,
   normalizeColumnLetter,
+  REQUIRED_FIELDS_BY_TYPE,
 } from '@/src/services/integrations/spreadsheetUtils';
 
 interface ColumnMappingStepProps {
+  integrationType: IntegrationType;
   selectedFields: EsticaFieldKey[];
   fieldMapping: FieldMapping;
   preserveUnmappedColumns: boolean;
@@ -37,6 +39,7 @@ interface ColumnMappingStepProps {
 }
 
 export default function ColumnMappingStep({
+  integrationType,
   selectedFields,
   fieldMapping,
   preserveUnmappedColumns,
@@ -68,7 +71,9 @@ export default function ColumnMappingStep({
         <Alert status="info" variant="left-accent" borderRadius="md">
           <AlertIcon />
           <Box fontSize="xs">
-            Cada franquia pode possuir uma planilha com estrutura própria. Fórmulas e colunas sem mapeamento explícito não serão alteradas.
+            {integrationType === 'indicadores_consolidados'
+              ? 'Consolidado semanal: cada unidade terá uma única linha por semana, atualizada a cada envio. Somente as colunas mapeadas abaixo são gravadas; Investimento, Vendas, Faturamento, fórmulas e demais colunas não são alterados.'
+              : 'Cada franquia pode possuir uma planilha com estrutura própria. Fórmulas e colunas sem mapeamento explícito não serão alteradas.'}
           </Box>
         </Alert>
 
@@ -100,7 +105,8 @@ export default function ColumnMappingStep({
               </Thead>
               <Tbody>
                 {selectedFields.map((fieldKey) => {
-                  const fieldDef = ESTICA_FIELD_CATALOG.find((f) => f.key === fieldKey);
+                  const fieldDef = findFieldDefinition(fieldKey, integrationType);
+                  const isRequired = REQUIRED_FIELDS_BY_TYPE[integrationType].includes(fieldKey);
                   const entry = fieldMapping[fieldKey] ?? {
                     field_key: fieldKey,
                     column_letter: '',
@@ -116,6 +122,7 @@ export default function ColumnMappingStep({
                         </Text>
                         <Text fontSize="xs" color={mutedText}>
                           {fieldDef?.category === 'identificacao' ? 'Identificação' : 'Dado operacional'}
+                          {isRequired ? ' • obrigatório' : ''}
                         </Text>
                       </Td>
                       <Td>

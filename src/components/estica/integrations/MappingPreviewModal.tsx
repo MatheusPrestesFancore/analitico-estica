@@ -28,7 +28,7 @@ import {
 } from '@chakra-ui/react';
 import type { SheetIntegrationConfig } from '@/src/types/integrations';
 import {
-  ESTICA_FIELD_CATALOG,
+  findFieldDefinition,
   INTEGRATION_STATUS_META,
   INTEGRATION_TYPE_LABELS,
 } from '@/src/services/integrations/spreadsheetUtils';
@@ -71,7 +71,9 @@ export default function MappingPreviewModal({
             <Alert status="info" borderRadius="md">
               <AlertIcon />
               <Text fontSize="sm">
-                Esta visualização mostra os campos configurados e suas colunas de destino na planilha, sem gravar dados reais no Google Sheets.
+                {integration.integration_type === 'indicadores_consolidados'
+                  ? 'Consolidado semanal: uma linha por unidade e semana. Somente as colunas abaixo são gravadas; as demais colunas e fórmulas da planilha não são alteradas.'
+                  : 'Esta visualização mostra os campos configurados e suas colunas de destino na planilha, sem gravar dados reais no Google Sheets.'}
               </Text>
             </Alert>
 
@@ -112,8 +114,9 @@ export default function MappingPreviewModal({
                     </Tr>
                   ) : (
                     mappedCells.map((cell) => {
-                      const fieldMeta = ESTICA_FIELD_CATALOG.find(
-                        (f) => f.key === cell.fieldKey
+                      const fieldMeta = findFieldDefinition(
+                        cell.fieldKey,
+                        integration.integration_type
                       );
                       return (
                         <Tr key={cell.fieldKey}>

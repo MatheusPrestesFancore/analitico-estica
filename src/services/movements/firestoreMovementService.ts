@@ -688,8 +688,9 @@ export async function saveMovementTransactional(
         total_active_integrations: 0,
         synced_count: 0,
         failed_count: 1,
+        sync_status: 'error',
         details:
-          'Movimento enviado e salvo. A sincronização com o Google Sheets falhou e será reenviada automaticamente.',
+          'Movimento salvo com sucesso, mas não foi possível sincronizar com o Google Sheets. Tente sincronizar novamente.',
       };
     }
   }

@@ -38,6 +38,38 @@ export class FakeSheet {
     return rows.sort((a, b) => a - b);
   }
 
+  /** Coluna inteira como a API devolve com majorDimension=COLUMNS (vazios intermediários = ''). */
+  column(col: string): Cell[] {
+    const last = this.lastRow(col);
+    const out: Cell[] = [];
+    for (let r = 1; r <= last; r += 1) out.push(this.cells.get(`${col}${r}`) ?? '');
+    return out;
+  }
+
+  /** Linhas inteiras (range "1:5"), como values.get devolve. */
+  rows(from: number, to: number): Cell[][] {
+    const out: Cell[][] = [];
+    for (let r = from; r <= to; r += 1) {
+      const row: Cell[] = [];
+      for (const [k, v] of this.cells) {
+        const m = k.match(/^([A-Z]+)(\d+)$/)!;
+        if (Number(m[2]) === r) row[colToNum(m[1]) - 1] = v;
+      }
+      out.push(Array.from(row, (v) => v ?? ''));
+    }
+    return out;
+  }
+
+  private checkTab(range: string): void {
+    const m = range.match(/^'(.+)'!/);
+    const tab = m ? m[1].replace(/''/g, "'") : '';
+    if (!this.tabs.includes(tab)) {
+      const err = new Error('Unable to parse range') as Error & { code: number };
+      err.code = 400;
+      throw err;
+    }
+  }
+
   private parse(range: string) {
     const m = range.match(/^'(.+)'!([A-Z]+)(\d*)(?::([A-Z]+)(\d*))?$/);
     if (!m) throw new Error(`range inválido: ${range}`);
@@ -64,6 +96,11 @@ export class FakeSheet {
       async get(p: { range: string; valueRenderOption?: string }) {
         self.guard();
         self.calls.push(`get ${p.range}`);
+        const rowRange = p.range.match(/!(\d+):(\d+)$/);
+        if (rowRange) {
+          self.checkTab(p.range);
+          return { data: { values: self.rows(Number(rowRange[1]), Number(rowRange[2])) } };
+        }
         const { col, row } = self.parse(p.range);
         if (row) {
           const v = self.cells.get(`${col}${row}`);
@@ -92,13 +129,17 @@ export class FakeSheet {
         self.cells.set(`${col}${row}`, p.requestBody.values[0][0]);
         return { data: { updates: { updatedRange: `'${self.tabs[0]}'!${col}${row}` } } };
       },
-      async batchGet(p: { ranges: string[] }) {
+      async batchGet(p: { ranges: string[]; majorDimension?: string }) {
         self.guard();
         self.calls.push(`batchGet ${p.ranges.length}`);
         return {
           data: {
             valueRanges: p.ranges.map((r) => {
               const { col, row } = self.parse(r);
+              if (row === null) {
+                const values = self.column(col);
+                return { range: r, values: values.length ? [values] : [] };
+              }
               const v = self.cells.get(`${col}${row}`);
               return { range: r, values: v === undefined ? [] : [[v]] };
             }),

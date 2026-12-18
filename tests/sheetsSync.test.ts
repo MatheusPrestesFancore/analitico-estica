@@ -290,7 +290,7 @@ describe('Configuração de integrações (admin)', () => {
     const okCheck = async () => ({ configured: true, ok: true, status: 'ativa' as const, message: 'ok', write_test: 'ok' as const });
     const tested = await runIntegrationLifecycleAction('int-uni-a-1', 'test', adminSession(), 'tok', db, okCheck);
     expect(tested.integration.integration_status).toBe('aguardando_validacao');
-    const activated = await runIntegrationLifecycleAction('int-uni-a-1', 'activate', adminSession(), 'tok', db, okCheck);
+    const activated = await runIntegrationLifecycleAction('int-uni-a-1', 'activate', adminSession(), 'tok', db, okCheck, () => true);
     expect(activated.integration.integration_status).toBe('ativa');
     expect(activated.integration.active_since).toBeTruthy();
     const failCheck = async () => ({ configured: true, ok: false, status: 'erro_de_conexao' as const, message: 'sem acesso' });

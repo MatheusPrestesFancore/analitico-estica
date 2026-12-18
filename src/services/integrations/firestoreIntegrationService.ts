@@ -14,10 +14,13 @@ import type {
   SheetIntegrationConfig,
 } from '@/src/types/integrations';
 import {
-  ESTICA_FIELD_CATALOG,
   extractSpreadsheetId,
+  fieldsForIntegrationType,
+  findFieldDefinition,
   normalizeColumnLetter,
+  REQUIRED_FIELDS_BY_TYPE,
 } from './spreadsheetUtils';
+import { isServiceIdentityConfigured } from '@/src/services/auth/serviceIdentity';
 import {
   isGoogleSheetsOAuthConfigured,
   verifyGoogleSheetAccess,
@@ -33,8 +36,6 @@ export interface SaveIntegrationInput {
   field_mapping: SheetIntegrationConfig['field_mapping'];
   preserve_unmapped_columns: boolean;
 }
-
-const KNOWN_FIELD_KEYS = new Set<string>(ESTICA_FIELD_CATALOG.map((f) => f.key));
 
 type AccessChecker = typeof verifyGoogleSheetAccess;
 
@@ -95,11 +96,17 @@ export function validateFieldMapping(
 ): SheetIntegrationConfig['field_mapping'] {
   const cleanedMapping: SheetIntegrationConfig['field_mapping'] = {};
   const usedColumns = new Map<string, string>();
+  // Cada tipo aceita somente os campos do seu catálogo (consolidado ≠ movimento diário).
+  const knownKeys = new Set<string>(fieldsForIntegrationType(integrationType).map((f) => f.key));
 
   for (const [key, entry] of Object.entries(rawMapping || {})) {
     if (!entry) continue;
-    if (!KNOWN_FIELD_KEYS.has(key)) {
-      throw new AuthHttpError(400, 'UNKNOWN_FIELD', `Campo desconhecido no mapeamento: "${key}".`);
+    if (!knownKeys.has(key)) {
+      throw new AuthHttpError(
+        400,
+        'UNKNOWN_FIELD',
+        `Campo desconhecido para o tipo de integração selecionado: "${key}".`
+      );
     }
     const col = normalizeColumnLetter(entry.column_letter || '');
     if (!col) {
@@ -134,6 +141,15 @@ export function validateFieldMapping(
       400,
       'MOVEMENT_ID_REQUIRED',
       'Mapeie o campo "Identificador do movimento": ele é a chave que impede linhas duplicadas na planilha.'
+    );
+  }
+  const missing = REQUIRED_FIELDS_BY_TYPE[integrationType].filter((k) => !cleanedMapping[k]);
+  if (missing.length > 0) {
+    const labels = missing.map((k) => findFieldDefinition(k, integrationType)?.label ?? k);
+    throw new AuthHttpError(
+      400,
+      'REQUIRED_FIELDS_MISSING',
+      `Mapeie as colunas obrigatórias do consolidado semanal: ${labels.join(', ')}.`
     );
   }
   return cleanedMapping;
@@ -244,7 +260,10 @@ export async function saveIntegrationForAdmin(
 }
 
 function writeTestColumnFor(integration: SheetIntegrationConfig): string | null {
-  const key = integration.field_mapping.movimento_id?.column_letter;
+  const key =
+    integration.integration_type === 'indicadores_consolidados'
+      ? integration.field_mapping.semana?.column_letter
+      : integration.field_mapping.movimento_id?.column_letter;
   if (key) return key;
   const first = Object.values(integration.field_mapping).find((m) => m?.column_letter);
   return first?.column_letter ?? null;
@@ -256,7 +275,8 @@ export async function runIntegrationLifecycleAction(
   session: AuthenticatedEsticaSession,
   idToken: string,
   db: FirestoreDbClient = firestoreRestClient,
-  checkAccess: AccessChecker = verifyGoogleSheetAccess
+  checkAccess: AccessChecker = verifyGoogleSheetAccess,
+  serviceConfigured: () => boolean = isServiceIdentityConfigured
 ): Promise<{
   integration: SheetIntegrationConfig;
   message: string;
@@ -334,6 +354,19 @@ export async function runIntegrationLifecycleAction(
   }
   if (action === 'reactivate' && current.integration_status !== 'desativada') {
     throw new AuthHttpError(400, 'INVALID_TRANSITION', 'Somente integrações desativadas podem ser reativadas.');
+  }
+
+  if (action === 'activate' || action === 'reactivate') {
+    // Só ativa com os campos obrigatórios mapeados (lança erro claro se faltar algum)…
+    validateFieldMapping(current.field_mapping, current.integration_type);
+    // …e com a identidade de serviço do servidor, sem a qual nada seria sincronizado.
+    if (!serviceConfigured()) {
+      throw new AuthHttpError(
+        400,
+        'SYNC_SERVICE_NOT_CONFIGURED',
+        'Sincronização indisponível: configure SYNC_SERVICE_EMAIL e SYNC_SERVICE_PASSWORD no servidor antes de ativar.'
+      );
+    }
   }
 
   // 'test', 'activate', 'reactivate': validação REAL na Google Sheets API (leitura + escrita não destrutiva)

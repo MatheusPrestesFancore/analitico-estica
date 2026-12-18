@@ -159,6 +159,31 @@ export default function MovimentoDiarioView() {
     return activeMovimentoUnit;
   }, [authSession, movimento.unidade_id, activeMovimentoUnit]);
 
+  // Popup de envio: verifica (sem expor configurações) se a unidade tem integração ativa.
+  const [sheetsActive, setSheetsActive] = useState<boolean | null>(null);
+  const confirmUnitId = isOpen ? displayedUnit?.unidade_id ?? null : null;
+  useEffect(() => {
+    if (!confirmUnitId) return;
+    let cancelled = false;
+    setSheetsActive(null);
+    authorizedFetch(
+      `/api/integrations/sync/status?unidade_id=${encodeURIComponent(confirmUnitId)}`,
+      { cache: 'no-store' }
+    )
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const data = (await res.json()) as { sheets_active?: boolean };
+        return Boolean(data.sheets_active);
+      })
+      .catch(() => null)
+      .then((active) => {
+        if (!cancelled) setSheetsActive(active);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [confirmUnitId, authorizedFetch]);
+
   const cidadeUf = displayedUnit
     ? `${displayedUnit.cidade}/${displayedUnit.uf}`
     : 'Nenhuma unidade vinculada';
@@ -338,18 +363,42 @@ export default function MovimentoDiarioView() {
       }));
       onClose();
 
+      // O movimento já está salvo no Firestore; o Google Sheets nunca impede o envio.
       const syncInfo = result.record.sync_summary;
-      toast({
-        title: `Movimento enviado (${result.record.movement_id})`,
-        description: syncInfo?.triggered
-          ? syncInfo.details
-          : `Gravado no Cloud Firestore e bloqueado para edição no Histórico.${
-              syncInfo?.details ? ` ${syncInfo.details}` : ''
-            }`,
-        status: syncInfo?.failed_count ? 'warning' : 'success',
-        duration: 5500,
-        isClosable: true,
-      });
+      const syncStatus =
+        syncInfo?.sync_status ??
+        (syncInfo?.failed_count ? 'error' : syncInfo?.triggered ? 'synced' : 'not_configured');
+      const movementId = result.record.movement_id;
+      if (syncStatus === 'synced') {
+        toast({
+          title: 'Movimento enviado com sucesso e sincronizado com o Google Sheets.',
+          description: `Registro ${movementId} bloqueado para edição no Histórico.`,
+          status: 'success',
+          duration: 5500,
+          isClosable: true,
+        });
+      } else if (syncStatus === 'error' || syncStatus === 'pending') {
+        toast({
+          title:
+            syncStatus === 'error'
+              ? 'Movimento salvo com sucesso, mas não foi possível sincronizar com o Google Sheets. Tente sincronizar novamente.'
+              : 'Movimento salvo com sucesso. A sincronização com o Google Sheets está pendente.',
+          description: `Registro ${movementId} salvo no sistema. A sincronização ficou registrada para reenvio.`,
+          status: 'warning',
+          duration: 8000,
+          isClosable: true,
+        });
+      } else {
+        toast({
+          title: `Movimento enviado (${movementId})`,
+          description: `Salvo no sistema e bloqueado para edição no Histórico.${
+            syncInfo?.details ? ` ${syncInfo.details}` : ''
+          }`,
+          status: 'success',
+          duration: 5500,
+          isClosable: true,
+        });
+      }
     } finally {
       inFlightRef.current = false;
       setSubmitting(false);
@@ -778,6 +827,7 @@ export default function MovimentoDiarioView() {
         totalAtendimentos={totalAtendimentos}
         noShowDisplay={noShowDisplay}
         isSubmitting={submitting}
+        sheetsActive={sheetsActive}
       />
     </EsticaSidebarShell>
   );

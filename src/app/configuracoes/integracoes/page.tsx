@@ -26,8 +26,11 @@ import IntegrationFormCard, {
 import RegisteredIntegrationsList from '@/src/components/estica/integrations/RegisteredIntegrationsList';
 import MappingPreviewModal from '@/src/components/estica/integrations/MappingPreviewModal';
 import { useEsticaSession } from '@/src/context/EsticaSessionContext';
+import type { HeaderSuggestion } from '@/src/services/integrations/spreadsheetUtils';
 import type {
+  EsticaFieldKey,
   IntegrationActionType,
+  IntegrationType,
   SheetIntegrationConfig,
 } from '@/src/types/integrations';
 
@@ -58,9 +61,11 @@ export default function IntegracoesPage() {
     service_identity_configured: boolean;
     source: 'firestore' | 'env' | null;
     account_email: string | null;
+    missing_env?: string[];
   } | null>(null);
   const [googleBusy, setGoogleBusy] = useState<boolean>(false);
 
+  const missingEnv = googleStatus?.missing_env ?? [];
   const textColor = useColorModeValue('#182E54', '#F2F6FF');
   const mutedText = useColorModeValue('#5B6E8C', '#94A8C7');
 
@@ -229,6 +234,8 @@ export default function IntegracoesPage() {
   const handleTestDraftConnection = async (params: {
     spreadsheet_url: string;
     sheet_name: string;
+    integration_type: IntegrationType;
+    write_test_column?: string;
   }) => {
     const res = await authorizedFetch('/api/integrations/test-connection', {
       method: 'POST',
@@ -238,10 +245,18 @@ export default function IntegracoesPage() {
     if (await handleUnauthorizedResponse(res.status)) {
       return { ok: false, configured: false, message: 'Sessão expirada.' };
     }
-    return (await res.json()) as {
-      ok: boolean;
-      configured: boolean;
-      message: string;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      configured?: boolean;
+      message?: string;
+      error?: string;
+      header_suggestions?: Partial<Record<EsticaFieldKey, HeaderSuggestion>>;
+    };
+    return {
+      ok: Boolean(data.ok),
+      configured: Boolean(data.configured),
+      message: data.message || data.error || 'Não foi possível testar a conexão.',
+      header_suggestions: data.header_suggestions,
     };
   };
 
@@ -397,15 +412,32 @@ export default function IntegracoesPage() {
           </VStack>
         ) : (
           <>
-            {!googleSheetsConfigured && (
+            {/* Aviso dinâmico: calculado no servidor (somente nomes de variáveis, nunca valores). */}
+            {googleStatus && (missingEnv.length > 0 || !googleSheetsConfigured) && (
               <Alert status="info" borderRadius="lg" variant="left-accent">
                 <AlertIcon />
                 <Box fontSize="sm">
-                  <AlertTitle>Google Sheets API ainda não configurada</AlertTitle>
+                  <AlertTitle>
+                    {missingEnv.length > 0
+                      ? 'Google Sheets API ainda não configurada'
+                      : 'Conta Google ainda não conectada'}
+                  </AlertTitle>
                   <AlertDescription>
-                    As configurações já são persistidas no Cloud Firestore. {googleStatus?.connect_flow_available
-                      ? <>Clique em <strong>Conectar conta Google</strong> e autorize o acesso às planilhas com a conta que é editora delas.</>
-                      : <>Configure na Vercel <code>GOOGLE_OAUTH_CLIENT_ID</code>, <code>GOOGLE_OAUTH_CLIENT_SECRET</code>, <code>GOOGLE_OAUTH_REDIRECT_URI</code>, <code>GOOGLE_TOKEN_ENCRYPTION_KEY</code>, <code>SYNC_SERVICE_EMAIL</code> e <code>SYNC_SERVICE_PASSWORD</code> para habilitar a conexão.</>}{' '}
+                    As configurações já são persistidas no Cloud Firestore.{' '}
+                    {missingEnv.length > 0 ? (
+                      <>
+                        Configure no servidor (Vercel):{' '}
+                        {missingEnv.map((name, i) => (
+                          <span key={name}>
+                            {i > 0 ? ', ' : ''}
+                            <code>{name}</code>
+                          </span>
+                        ))}
+                        .
+                      </>
+                    ) : googleStatus.connect_flow_available ? (
+                      <>Clique em <strong>Conectar conta Google</strong> e autorize o acesso às planilhas com a conta que é editora delas.</>
+                    ) : null}{' '}
                     Depois disso, os botões <strong>Testar conexão</strong>, <strong>Ativar</strong> e a sincronização automática serão habilitados.
                   </AlertDescription>
                 </Box>

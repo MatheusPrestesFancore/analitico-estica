@@ -37,7 +37,11 @@ import type {
 import {
   ESTICA_FIELD_CATALOG,
   extractSpreadsheetId,
+  fieldsForIntegrationType,
+  findFieldDefinition,
+  REQUIRED_FIELDS_BY_TYPE,
   SUGGESTED_SHEET_TABS,
+  type HeaderSuggestion,
 } from '@/src/services/integrations/spreadsheetUtils';
 import ColumnMappingStep from './ColumnMappingStep';
 
@@ -61,7 +65,14 @@ interface IntegrationFormCardProps {
   onTestDraftConnection: (params: {
     spreadsheet_url: string;
     sheet_name: string;
-  }) => Promise<{ ok: boolean; configured: boolean; message: string }>;
+    integration_type: IntegrationType;
+    write_test_column?: string;
+  }) => Promise<{
+    ok: boolean;
+    configured: boolean;
+    message: string;
+    header_suggestions?: Partial<Record<EsticaFieldKey, HeaderSuggestion>>;
+  }>;
 }
 
 const DEFAULT_SELECTED_FIELDS: EsticaFieldKey[] = [
@@ -73,6 +84,28 @@ const DEFAULT_SELECTED_FIELDS: EsticaFieldKey[] = [
   'sessoes_50_min',
   'total_atendimentos',
 ];
+
+/** Consolidado semanal: campos obrigatórios, SEM coluna pré-definida (cada planilha tem sua estrutura). */
+const CONSOLIDATED_DEFAULT_FIELDS: EsticaFieldKey[] =
+  REQUIRED_FIELDS_BY_TYPE.indicadores_consolidados;
+
+function createConsolidatedMapping(keys: EsticaFieldKey[]): FieldMapping {
+  const mapping: FieldMapping = {};
+  keys.forEach((key) => {
+    mapping[key] = {
+      field_key: key,
+      column_letter: '',
+      sheet_header: findFieldDefinition(key, 'indicadores_consolidados')?.label ?? key,
+      preserve_formula: true,
+    };
+  });
+  return mapping;
+}
+
+const DEFAULT_SHEET_BY_TYPE: Record<IntegrationType, string> = {
+  movimentos_diarios: 'Movimento Diário',
+  indicadores_consolidados: 'Media Geral',
+};
 
 function createDefaultMapping(keys: EsticaFieldKey[]): FieldMapping {
   const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M'];
@@ -168,16 +201,37 @@ export default function IntegrationFormCard({
     [spreadsheetUrl]
   );
 
+  const fieldCatalog = useMemo(() => fieldsForIntegrationType(integrationType), [integrationType]);
+  const requiredFields = REQUIRED_FIELDS_BY_TYPE[integrationType];
+  const isConsolidated = integrationType === 'indicadores_consolidados';
   const identificationFields = useMemo(
-    () => ESTICA_FIELD_CATALOG.filter((f) => f.category === 'identificacao'),
-    []
+    () => fieldCatalog.filter((f) => f.category === 'identificacao'),
+    [fieldCatalog]
   );
   const metricFields = useMemo(
-    () => ESTICA_FIELD_CATALOG.filter((f) => f.category === 'metrica'),
-    []
+    () => fieldCatalog.filter((f) => f.category === 'metrica'),
+    [fieldCatalog]
   );
 
+  /** Troca de tipo pelo administrador: cada tipo tem campos próprios (o consolidado não usa os 13 campos diários). */
+  const handleTypeChange = (next: IntegrationType) => {
+    if (next === integrationType) return;
+    setIntegrationType(next);
+    if (next === 'indicadores_consolidados') {
+      setSelectedFields(CONSOLIDATED_DEFAULT_FIELDS);
+      setFieldMapping(createConsolidatedMapping(CONSOLIDATED_DEFAULT_FIELDS));
+    } else {
+      setSelectedFields(DEFAULT_SELECTED_FIELDS);
+      setFieldMapping(createDefaultMapping(DEFAULT_SELECTED_FIELDS));
+    }
+    setSheetName((prev) =>
+      !prev.trim() || prev === DEFAULT_SHEET_BY_TYPE[integrationType] ? DEFAULT_SHEET_BY_TYPE[next] : prev
+    );
+    setConnectionFeedback(null);
+  };
+
   const toggleField = (fieldKey: EsticaFieldKey) => {
+    if (isConsolidated && requiredFields.includes(fieldKey)) return;
     setSelectedFields((prev) => {
       const exists = prev.includes(fieldKey);
       if (exists) {
@@ -190,7 +244,7 @@ export default function IntegrationFormCard({
       }
 
       const nextList = [...prev, fieldKey];
-      const meta = ESTICA_FIELD_CATALOG.find((item) => item.key === fieldKey);
+      const meta = findFieldDefinition(fieldKey, integrationType);
       setFieldMapping((curr) => ({
         ...curr,
         [fieldKey]: curr[fieldKey] ?? {
@@ -274,6 +328,20 @@ export default function IntegrationFormCard({
       return null;
     }
 
+    const missingRequired = requiredFields.filter((key) => !selectedFields.includes(key));
+    if (isConsolidated && missingRequired.length > 0) {
+      toast({
+        title: 'Campos obrigatórios do consolidado',
+        description: `Selecione: ${missingRequired
+          .map((k) => findFieldDefinition(k, integrationType)?.label ?? k)
+          .join(', ')}.`,
+        status: 'warning',
+        duration: 4500,
+        isClosable: true,
+      });
+      return null;
+    }
+
     const missingColumns = selectedFields.filter(
       (key) => !fieldMapping[key]?.column_letter?.trim()
     );
@@ -337,13 +405,44 @@ export default function IntegrationFormCard({
 
     setTestingConnection(true);
     try {
+      const writeTestColumn = isConsolidated
+        ? fieldMapping.semana?.column_letter
+        : fieldMapping.movimento_id?.column_letter;
       const result = await onTestDraftConnection({
         spreadsheet_url: spreadsheetUrl.trim(),
         sheet_name: sheetName.trim(),
+        integration_type: integrationType,
+        write_test_column: writeTestColumn || undefined,
       });
+
+      // Sugestão pelo cabeçalho: preenche SOMENTE campos selecionados ainda sem coluna
+      // (o que o administrador já configurou prevalece).
+      const suggestions = result.header_suggestions ?? {};
+      const applied: string[] = [];
+      if (result.ok) {
+        setFieldMapping((prev) => {
+          const next = { ...prev };
+          for (const key of selectedFields) {
+            const sug = suggestions[key];
+            const entry = next[key];
+            if (sug && entry && !entry.column_letter?.trim()) {
+              next[key] = {
+                ...entry,
+                column_letter: sug.column_letter,
+                sheet_header: sug.sheet_header || entry.sheet_header,
+              };
+              applied.push(`${findFieldDefinition(key, integrationType)?.label ?? key} → ${sug.column_letter}`);
+            }
+          }
+          return next;
+        });
+      }
       setConnectionFeedback({
         ok: result.ok,
-        message: result.message,
+        message:
+          applied.length > 0
+            ? `${result.message} Colunas sugeridas pelo cabeçalho (confira antes de salvar): ${applied.join(', ')}.`
+            : result.message,
       });
     } finally {
       setTestingConnection(false);
@@ -508,7 +607,7 @@ export default function IntegrationFormCard({
             <FormLabel fontSize="sm">Tipo de informação (integration_type)</FormLabel>
             <RadioGroup
               value={integrationType}
-              onChange={(val) => setIntegrationType(val as IntegrationType)}
+              onChange={(val) => handleTypeChange(val as IntegrationType)}
             >
               <Stack direction={{ base: 'column', sm: 'row' }} spacing={4} pt={1}>
                 <Radio value="movimentos_diarios" colorScheme="blue">
@@ -531,7 +630,9 @@ export default function IntegrationFormCard({
                 Dados que serão enviados
               </Text>
               <Text fontSize="xs" color={mutedText}>
-                Selecione individualmente os campos de identificação e métricas do Analítico Estica.
+                {isConsolidated
+                  ? 'Consolidado semanal: Semana #, Período, Data Final e Sessões Realizadas são obrigatórios. Os demais são opcionais e só devem ser marcados se a planilha tiver uma coluna com o mesmo significado.'
+                  : 'Selecione individualmente os campos de identificação e métricas do Analítico Estica.'}
               </Text>
             </Box>
             <HStack spacing={2}>
@@ -540,10 +641,10 @@ export default function IntegrationFormCard({
                 size="xs"
                 variant="outline"
                 onClick={() => {
-                  const all = ESTICA_FIELD_CATALOG.map((f) => f.key);
+                  const all = fieldCatalog.map((f) => f.key);
                   setSelectedFields(all);
                   setFieldMapping((curr) => ({
-                    ...createDefaultMapping(all),
+                    ...(isConsolidated ? createConsolidatedMapping(all) : createDefaultMapping(all)),
                     ...curr,
                   }));
                 }}
@@ -555,6 +656,17 @@ export default function IntegrationFormCard({
                 size="xs"
                 variant="ghost"
                 onClick={() => {
+                  if (isConsolidated) {
+                    setSelectedFields(CONSOLIDATED_DEFAULT_FIELDS);
+                    setFieldMapping((curr) => {
+                      const kept: FieldMapping = {};
+                      for (const k of CONSOLIDATED_DEFAULT_FIELDS) {
+                        kept[k] = curr[k] ?? createConsolidatedMapping([k])[k];
+                      }
+                      return kept;
+                    });
+                    return;
+                  }
                   setSelectedFields([]);
                   setFieldMapping({});
                 }}
@@ -580,6 +692,7 @@ export default function IntegrationFormCard({
                   <Checkbox
                     key={field.key}
                     isChecked={selectedFields.includes(field.key)}
+                    isDisabled={isConsolidated && requiredFields.includes(field.key)}
                     onChange={() => toggleField(field.key)}
                     colorScheme="blue"
                     size="sm"
@@ -605,6 +718,7 @@ export default function IntegrationFormCard({
                   <Checkbox
                     key={field.key}
                     isChecked={selectedFields.includes(field.key)}
+                    isDisabled={isConsolidated && requiredFields.includes(field.key)}
                     onChange={() => toggleField(field.key)}
                     colorScheme="blue"
                     size="sm"
@@ -618,6 +732,7 @@ export default function IntegrationFormCard({
         </Box>
 
         <ColumnMappingStep
+          integrationType={integrationType}
           selectedFields={selectedFields}
           fieldMapping={fieldMapping}
           preserveUnmappedColumns={preserveUnmappedColumns}

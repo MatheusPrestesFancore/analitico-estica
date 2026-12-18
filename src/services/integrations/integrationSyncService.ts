@@ -8,6 +8,12 @@
 //     status 'success'                 → movimento já está na planilha (não reenvia)
 //     status 'error'                   → elegível para reenvio (manual ou Vercel Cron)
 //   integration_sync_logs/{sync_id}    → trilha de cada tentativa
+//
+// Integrações de CONSOLIDADO SEMANAL (indicadores_consolidados) usam um estado por
+// semana: integration_sync_state/{integration_id}__WEEK__{unidade_id}-{ano}-{semana}.
+// O lease desse documento serializa envios simultâneos da mesma semana (nunca duas
+// linhas para a mesma unidade + ano + semana) e a impressão digital (fingerprint) do
+// consolidado indica se a linha da planilha está atualizada.
 import {
   firestoreRestClient,
   FirestoreRestError,
@@ -17,14 +23,20 @@ import {
   getServiceIdToken,
   isServiceIdentityConfigured,
 } from '@/src/services/auth/serviceIdentity';
-import type { SheetIntegrationConfig } from '@/src/types/integrations';
+import type {
+  IntegrationSyncLog,
+  SheetIntegrationConfig,
+  WeeklyConsolidation,
+} from '@/src/types/integrations';
 import type { MovementRecord, MovementSyncSummary } from '@/src/types/movements';
 import {
   createSheetsOAuthClient,
   isGoogleSheetsOAuthConfigured,
   syncMovementToGoogleSheet,
+  syncWeeklyConsolidationToGoogleSheet,
   type SheetsClient,
 } from './googleSheetsApiClient';
+import { consolidateWeek, isoWeekInfo } from './weeklyConsolidation';
 
 const LEASE_MS = 2 * 60 * 1000;
 
@@ -35,6 +47,7 @@ export interface SyncDeps {
   isServiceConfigured?: () => boolean;
   sheetsClient?: () => Promise<SheetsClient | null>;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface ResolvedDeps {
@@ -44,6 +57,7 @@ interface ResolvedDeps {
   isServiceConfigured: () => boolean;
   sheetsClient: () => Promise<SheetsClient | null>;
   now: () => number;
+  sleep: (ms: number) => Promise<void>;
 }
 
 function resolveDeps(deps?: SyncDeps): ResolvedDeps {
@@ -54,6 +68,7 @@ function resolveDeps(deps?: SyncDeps): ResolvedDeps {
     isServiceConfigured: deps?.isServiceConfigured ?? isServiceIdentityConfigured,
     sheetsClient: deps?.sheetsClient ?? createSheetsOAuthClient,
     now: deps?.now ?? Date.now,
+    sleep: deps?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
   };
 }
 
@@ -69,6 +84,18 @@ export interface SyncStateDoc {
   last_error: string | null;
   synced_at: string | null;
   updated_at: string;
+  // Somente no estado semanal (consolidado)
+  week_key?: string;
+  iso_year?: number;
+  iso_week?: number;
+  week_end?: string;
+  fingerprint?: string | null;
+  sessoes_realizadas?: number;
+  movements_count?: number;
+}
+
+export function weekSyncStateId(integrationId: string, weekKey: string): string {
+  return `${integrationId}__WEEK__${weekKey}`;
 }
 
 export function syncStateId(integrationId: string, movementId: string): string {
@@ -194,19 +221,207 @@ export async function syncOneIntegration(
   } catch (err) {
     console.error('Falha ao gravar integration_sync_state:', err);
   }
+  await recordSyncResult(d, token, integration, log, trigger, claim.attempts, errorMessage, ok, nowIso);
+
+  return ok ? { outcome: 'success' } : { outcome: 'error', error: errorMessage ?? undefined };
+}
+
+// ---------------------------------------------------------------------------
+// Consolidado semanal
+// ---------------------------------------------------------------------------
+
+const WEEK_LEASE_WAIT_MS = 1500;
+const WEEK_LEASE_WAIT_ATTEMPTS = 4;
+
+type WeekClaim =
+  | { claimed: true; attempts: number; knownRow: number | null; updateTime?: string }
+  | { claimed: false; reason: 'in_progress' };
+
+async function claimWeek(
+  d: ResolvedDeps,
+  token: string,
+  integration: SheetIntegrationConfig,
+  weekKey: string,
+  triggerMovementId: string
+): Promise<WeekClaim> {
+  const stateId = weekSyncStateId(integration.integration_id, weekKey);
+  const path = `integration_sync_state/${stateId}`;
+  for (let attempt = 0; attempt <= WEEK_LEASE_WAIT_ATTEMPTS; attempt += 1) {
+    const nowMs = d.now();
+    const snap = await d.db.getDocument<SyncStateDoc>(path, token);
+    const leased =
+      snap.exists &&
+      snap.data?.status === 'in_progress' &&
+      snap.data.lease_until &&
+      Date.parse(snap.data.lease_until) > nowMs;
+    if (!leased) {
+      const attempts = (snap.data?.attempts ?? 0) + 1;
+      const doc: SyncStateDoc = {
+        ...(snap.data ?? {}),
+        state_id: stateId,
+        integration_id: integration.integration_id,
+        unidade_id: integration.unidade_id,
+        movement_id: triggerMovementId,
+        status: 'in_progress',
+        attempts,
+        lease_until: new Date(nowMs + LEASE_MS).toISOString(),
+        row_number: snap.data?.row_number ?? null,
+        last_error: snap.data?.last_error ?? null,
+        synced_at: snap.data?.synced_at ?? null,
+        updated_at: new Date(nowMs).toISOString(),
+        week_key: weekKey,
+      };
+      try {
+        await d.db.commitWrites(
+          [
+            snap.exists
+              ? { type: 'set', path, data: doc as unknown as Record<string, unknown>, ifUpdateTime: snap.updateTime }
+              : { type: 'create', path, data: doc as unknown as Record<string, unknown> },
+          ],
+          token
+        );
+        return { claimed: true, attempts, knownRow: snap.data?.row_number ?? null };
+      } catch (err) {
+        if (
+          !(err instanceof FirestoreRestError) ||
+          !['TRANSACTION_CONFLICT', 'ALREADY_EXISTS', 'PRECONDITION_FAILED'].includes(err.code)
+        ) {
+          throw err;
+        }
+        // Outro envio pegou o lease no mesmo instante: aguarda e tenta de novo.
+      }
+    }
+    if (attempt < WEEK_LEASE_WAIT_ATTEMPTS) await d.sleep(WEEK_LEASE_WAIT_MS);
+  }
+  return { claimed: false, reason: 'in_progress' };
+}
+
+async function loadWeekMovements(
+  d: ResolvedDeps,
+  token: string,
+  unidadeId: string,
+  weekStart: string,
+  weekEnd: string
+): Promise<MovementRecord[]> {
+  const rows = await d.db.runQuery<MovementRecord>(
+    'movements',
+    [
+      { field: 'unidade_id', op: 'EQUAL', value: unidadeId },
+      { field: 'status', op: 'EQUAL', value: 'Enviado' },
+      { field: 'data_movimento', op: 'GREATER_THAN_OR_EQUAL', value: weekStart },
+      { field: 'data_movimento', op: 'LESS_THAN_OR_EQUAL', value: weekEnd },
+    ],
+    token
+  );
+  return rows.map((r) => r.data);
+}
+
+/**
+ * Recalcula a semana a partir do Firestore (somente movimentos Enviados) e grava a
+ * linha única da semana na planilha. Idempotente: repetir não cria linhas nem soma
+ * em dobro, porque o valor é sempre o total recalculado.
+ */
+export async function syncWeekForIntegration(
+  integration: SheetIntegrationConfig,
+  anyDateInWeek: string,
+  trigger: 'envio' | 'reenvio_manual' | 'reenvio_automatico',
+  deps?: SyncDeps,
+  triggerMovementId?: string
+): Promise<{ outcome: SingleSyncOutcome; error?: string; consolidation?: WeeklyConsolidation }> {
+  const d = resolveDeps(deps);
+  if (integration.integration_type !== 'indicadores_consolidados') {
+    return { outcome: 'skipped', error: 'Integração não é de consolidado semanal.' };
+  }
+  const info = isoWeekInfo(anyDateInWeek);
+  const unidade = { unidade_id: integration.unidade_id, unidade_nome: integration.unidade_nome };
+  const weekKey = consolidateWeek([], unidade, anyDateInWeek).week_key;
+  const token = await d.getToken();
+  const claim = await claimWeek(d, token, integration, weekKey, triggerMovementId || weekKey);
+  if (!claim.claimed) {
+    return { outcome: 'in_progress' };
+  }
+
+  const sheets = await d.sheetsClient();
+  let consolidation = consolidateWeek(
+    await loadWeekMovements(d, token, integration.unidade_id, info.week_start, info.week_end),
+    unidade,
+    anyDateInWeek
+  );
+  let log = await syncWeeklyConsolidationToGoogleSheet(integration, consolidation, sheets, {
+    knownRow: claim.knownRow,
+    triggerMovementId,
+  });
+  // Um envio concluído durante a gravação muda o total: recalcula e regrava uma vez.
+  if (log.status === 'success') {
+    const again = consolidateWeek(
+      await loadWeekMovements(d, token, integration.unidade_id, info.week_start, info.week_end),
+      unidade,
+      anyDateInWeek
+    );
+    if (again.fingerprint !== consolidation.fingerprint) {
+      consolidation = again;
+      log = await syncWeeklyConsolidationToGoogleSheet(integration, consolidation, sheets, {
+        knownRow: log.row_number ?? claim.knownRow,
+        triggerMovementId,
+      });
+    }
+  }
+
+  const nowIso = new Date(d.now()).toISOString();
+  const ok = log.status === 'success';
+  const errorMessage = ok ? null : log.error_message || `Sincronização não concluída (${log.status}).`;
+  const stateId = weekSyncStateId(integration.integration_id, weekKey);
+  const state: SyncStateDoc = {
+    state_id: stateId,
+    integration_id: integration.integration_id,
+    unidade_id: integration.unidade_id,
+    movement_id: triggerMovementId || weekKey,
+    status: ok ? 'success' : 'error',
+    attempts: claim.attempts,
+    lease_until: null,
+    row_number: log.row_number ?? claim.knownRow ?? null,
+    last_error: errorMessage,
+    synced_at: ok ? nowIso : null,
+    updated_at: nowIso,
+    week_key: weekKey,
+    iso_year: consolidation.iso_year,
+    iso_week: consolidation.iso_week,
+    week_end: consolidation.week_end,
+    fingerprint: ok ? consolidation.fingerprint : null,
+    sessoes_realizadas: consolidation.sessoes_realizadas,
+    movements_count: consolidation.movements_count,
+  };
+
+  try {
+    await d.db.setDocument(`integration_sync_state/${stateId}`, state as unknown as Record<string, unknown>, token);
+  } catch (err) {
+    console.error('Falha ao gravar integration_sync_state (semana):', err);
+  }
+  await recordSyncResult(d, token, integration, log, trigger, claim.attempts, errorMessage, ok, nowIso);
+
+  return ok
+    ? { outcome: 'success', consolidation }
+    : { outcome: 'error', error: errorMessage ?? undefined, consolidation };
+}
+
+async function recordSyncResult(
+  d: ResolvedDeps,
+  token: string,
+  integration: SheetIntegrationConfig,
+  log: IntegrationSyncLog & { row_number?: number },
+  trigger: string,
+  attempt: number,
+  errorMessage: string | null,
+  ok: boolean,
+  nowIso: string
+): Promise<void> {
   try {
     await d.db.commitWrites(
       [
         {
           type: 'create',
           path: `integration_sync_logs/${log.sync_id}`,
-          data: {
-            ...log,
-            trigger,
-            attempt: claim.attempts,
-            error_message: errorMessage,
-            row_number: log.row_number ?? null,
-          },
+          data: { ...log, trigger, attempt, error_message: errorMessage, row_number: log.row_number ?? null },
         },
       ],
       token
@@ -225,84 +440,102 @@ export async function syncOneIntegration(
   } catch (err) {
     console.error('Falha ao atualizar status da integração:', err);
   }
-
-  return ok ? { outcome: 'success' } : { outcome: 'error', error: errorMessage ?? undefined };
 }
 
-async function listActiveMovementIntegrations(
+async function listActiveIntegrations(
   d: ResolvedDeps,
   token: string,
   unidadeId?: string
 ): Promise<SheetIntegrationConfig[]> {
-  const filters = [
-    { field: 'integration_type', op: 'EQUAL' as const, value: 'movimentos_diarios' },
-    { field: 'integration_status', op: 'EQUAL' as const, value: 'ativa' },
-  ];
-  if (unidadeId) {
-    filters.unshift({ field: 'unidade_id', op: 'EQUAL' as const, value: unidadeId });
-  }
-  const rows = await d.db.runQuery<SheetIntegrationConfig>('integrations', filters, token);
-  return rows.map((r) => r.data);
+  const byType = await Promise.all(
+    (['movimentos_diarios', 'indicadores_consolidados'] as const).map(async (type) => {
+      const filters = [
+        { field: 'integration_type', op: 'EQUAL' as const, value: type },
+        { field: 'integration_status', op: 'EQUAL' as const, value: 'ativa' },
+      ];
+      if (unidadeId) {
+        filters.unshift({ field: 'unidade_id', op: 'EQUAL' as const, value: unidadeId });
+      }
+      const rows = await d.db.runQuery<SheetIntegrationConfig>('integrations', filters, token);
+      return rows.map((r) => r.data);
+    })
+  );
+  // Nunca usa a configuração de uma unidade em outra.
+  return byType.flat().filter((i) => !unidadeId || i.unidade_id === unidadeId);
 }
 
 /**
- * Chamado após o envio de um movimento (admin ou franqueado). Nunca lança exceção:
- * o movimento já está gravado e falhas ficam registradas para reenvio.
+ * Chamado após o envio de um movimento (admin ou franqueado), DEPOIS de o movimento
+ * já estar gravado no Firestore. Nunca lança exceção: falhas da planilha ficam
+ * registradas (sync_status = error/pending) para reenvio, sem perder o movimento.
  */
 export async function syncSentMovementToSheets(
   record: MovementRecord,
   deps?: SyncDeps
 ): Promise<MovementSyncSummary> {
   const d = resolveDeps(deps);
-  const pending = (details: string): MovementSyncSummary => ({
+  const notConfigured = (details: string): MovementSyncSummary => ({
     triggered: false,
     total_active_integrations: 0,
     synced_count: 0,
     failed_count: 0,
+    sync_status: 'not_configured',
     details,
   });
 
   try {
     if (!d.isServiceConfigured()) {
-      return pending(
-        'Movimento salvo no Firestore. Sincronização com Google Sheets aguardando a identidade de serviço do servidor (SYNC_SERVICE_EMAIL/SYNC_SERVICE_PASSWORD).'
+      return notConfigured(
+        'Movimento salvo no sistema. A sincronização com o Google Sheets aguarda a identidade de serviço do servidor.'
       );
     }
     if (!(await d.isOAuthConfigured())) {
-      return pending(
-        'Movimento salvo no Firestore. Integração com Google Sheets aguardando autorização Google OAuth 2.0.'
+      return notConfigured(
+        'Movimento salvo no sistema. A integração com o Google Sheets aguarda a autorização da conta Google.'
       );
     }
 
     const token = await d.getToken();
-    const integrations = await listActiveMovementIntegrations(d, token, record.unidade_id);
+    const integrations = await listActiveIntegrations(d, token, record.unidade_id);
     if (integrations.length === 0) {
-      return pending('Movimento salvo no Firestore. Nenhuma planilha ativa para esta unidade.');
+      return notConfigured(
+        'Movimento salvo no sistema. A integração com o Google Sheets ainda não está ativa para esta unidade.'
+      );
     }
 
     let synced = 0;
     let failed = 0;
+    let pendingCount = 0;
     for (const integration of integrations) {
       try {
-        const res = await syncOneIntegration(integration, record, 'envio', deps);
+        const res =
+          integration.integration_type === 'indicadores_consolidados'
+            ? await syncWeekForIntegration(integration, record.data_movimento, 'envio', deps, record.movement_id)
+            : await syncOneIntegration(integration, record, 'envio', deps);
         if (res.outcome === 'success' || res.outcome === 'already_synced') synced += 1;
         else if (res.outcome === 'error') failed += 1;
+        else if (res.outcome === 'in_progress' || res.outcome === 'concurrent') pendingCount += 1;
       } catch (err) {
         console.error('Erro ao sincronizar integração:', integration.integration_id, err);
         failed += 1;
       }
     }
 
+    const sync_status: MovementSyncSummary['sync_status'] =
+      failed > 0 ? 'error' : pendingCount > 0 ? 'pending' : 'synced';
     return {
       triggered: true,
       total_active_integrations: integrations.length,
       synced_count: synced,
       failed_count: failed,
+      sync_status,
       last_sync_at: new Date(d.now()).toISOString(),
       details:
-        failed > 0
-          ? `Movimento salvo no Firestore; ${failed} planilha(s) falharam e serão reenviadas automaticamente.`
-          : `Movimento salvo e enviado para ${synced} planilha(s).`,
+        sync_status === 'error'
+          ? 'Movimento salvo com sucesso, mas não foi possível sincronizar com o Google Sheets. Tente sincronizar novamente.'
+          : sync_status === 'pending'
+            ? 'Movimento salvo com sucesso. A sincronização com o Google Sheets está pendente e será concluída no próximo reenvio.'
+            : 'Movimento enviado com sucesso e sincronizado com o Google Sheets.',
     };
   } catch (err) {
     console.error('Falha geral na sincronização pós-envio:', err);
@@ -311,8 +544,9 @@ export async function syncSentMovementToSheets(
       total_active_integrations: 0,
       synced_count: 0,
       failed_count: 1,
+      sync_status: 'error',
       details:
-        'Movimento salvo no Firestore. A sincronização com o Google Sheets falhou e será reenviada automaticamente.',
+        'Movimento salvo com sucesso, mas não foi possível sincronizar com o Google Sheets. Tente sincronizar novamente.',
     };
   }
 }
@@ -321,6 +555,7 @@ export interface RetryReport {
   configured: boolean;
   integrations_checked: number;
   movements_checked: number;
+  weeks_checked: number;
   synced: number;
   failed: number;
   skipped: number;
@@ -328,8 +563,10 @@ export interface RetryReport {
 }
 
 /**
- * Reenvia movimentos Enviados ainda não sincronizados (sem estado ou com erro) das
- * integrações ativas. Considera apenas envios a partir da ativação da integração.
+ * Reenvia o que ainda não está na planilha, a partir da ativação de cada integração:
+ *  - movimentos_diarios: movimentos Enviados sem estado 'success';
+ *  - indicadores_consolidados: semanas com movimento enviado após a ativação cuja linha
+ *    está com erro, pendente ou desatualizada (consolidado recalculado ≠ último gravado).
  */
 export async function retryPendingSyncs(
   options: { unitIds?: string[] | null; maxMovements?: number; trigger?: 'reenvio_manual' | 'reenvio_automatico' } = {},
@@ -340,6 +577,7 @@ export async function retryPendingSyncs(
     configured: false,
     integrations_checked: 0,
     movements_checked: 0,
+    weeks_checked: 0,
     synced: 0,
     failed: 0,
     skipped: 0,
@@ -354,14 +592,21 @@ export async function retryPendingSyncs(
   const trigger = options.trigger ?? 'reenvio_automatico';
   const token = await d.getToken();
 
-  let integrations = await listActiveMovementIntegrations(d, token);
+  let integrations = await listActiveIntegrations(d, token);
   if (options.unitIds) {
     const allowed = new Set(options.unitIds);
     integrations = integrations.filter((i) => allowed.has(i.unidade_id));
   }
 
   let processed = 0;
+  const tally = (outcome: SingleSyncOutcome) => {
+    if (outcome === 'success') report.synced += 1;
+    else if (outcome === 'error') report.failed += 1;
+    else report.skipped += 1;
+  };
+
   for (const integration of integrations) {
+    if (processed >= budget) break;
     report.integrations_checked += 1;
     const since = integration.active_since || integration.last_validated_at || '';
     const rows = await d.db.runQuery<MovementRecord>(
@@ -372,8 +617,43 @@ export async function retryPendingSyncs(
       ],
       token
     );
-    const candidates = rows
-      .map((r) => r.data)
+    const sent = rows.map((r) => r.data).filter((m) => m.unidade_id === integration.unidade_id);
+
+    if (integration.integration_type === 'indicadores_consolidados') {
+      const weeks = new Map<string, string>(); // week_end → uma data da semana
+      for (const m of sent) {
+        if ((m.enviado_at || m.updated_at || '') < since) continue;
+        const info = isoWeekInfo(m.data_movimento);
+        if (!weeks.has(info.week_end)) weeks.set(info.week_end, m.data_movimento);
+      }
+      const unidade = { unidade_id: integration.unidade_id, unidade_nome: integration.unidade_nome };
+      for (const [, date] of [...weeks.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        if (processed >= budget) break;
+        report.weeks_checked += 1;
+        const fresh = consolidateWeek(sent, unidade, date);
+        const stateSnap = await d.db.getDocument<SyncStateDoc>(
+          `integration_sync_state/${weekSyncStateId(integration.integration_id, fresh.week_key)}`,
+          token
+        );
+        if (
+          stateSnap.exists &&
+          stateSnap.data?.status === 'success' &&
+          stateSnap.data.fingerprint === fresh.fingerprint
+        ) {
+          continue;
+        }
+        processed += 1;
+        try {
+          tally((await syncWeekForIntegration(integration, date, trigger, deps)).outcome);
+        } catch (err) {
+          console.error('Falha no reenvio semanal:', integration.integration_id, fresh.week_key, err);
+          report.failed += 1;
+        }
+      }
+      continue;
+    }
+
+    const candidates = sent
       .filter((m) => (m.enviado_at || m.updated_at || '') >= since)
       .sort((a, b) => (a.enviado_at || a.updated_at || '').localeCompare(b.enviado_at || b.updated_at || ''));
 
@@ -389,18 +669,26 @@ export async function retryPendingSyncs(
       }
       processed += 1;
       try {
-        const res = await syncOneIntegration(integration, movement, trigger, deps);
-        if (res.outcome === 'success') report.synced += 1;
-        else if (res.outcome === 'error') report.failed += 1;
-        else report.skipped += 1;
+        tally((await syncOneIntegration(integration, movement, trigger, deps)).outcome);
       } catch (err) {
         console.error('Falha no reenvio:', integration.integration_id, movement.movement_id, err);
         report.failed += 1;
       }
     }
-    if (processed >= budget) break;
   }
 
   report.message = `Reenvio concluído: ${report.synced} sincronizado(s), ${report.failed} com falha, ${report.skipped} ignorado(s).`;
   return report;
+}
+
+/**
+ * Indica apenas SE a unidade tem integração ativa com o Google Sheets (sem expor
+ * planilha, mapeamento ou credenciais). Usado no popup de envio, inclusive pelo
+ * franqueado, que não tem leitura das configurações de integração.
+ */
+export async function hasActiveSheetsIntegration(unidadeId: string, deps?: SyncDeps): Promise<boolean> {
+  const d = resolveDeps(deps);
+  if (!d.isServiceConfigured() || !(await d.isOAuthConfigured())) return false;
+  const token = await d.getToken();
+  return (await listActiveIntegrations(d, token, unidadeId)).length > 0;
 }

@@ -179,6 +179,12 @@ export default function RegisteredIntegrationsList({
                       </Box>
                     </SimpleGrid>
 
+                    {item.last_sync_at && (
+                      <Text fontSize="xs" color={mutedText}>
+                        Última sincronização: {new Date(item.last_sync_at).toLocaleString('pt-BR')}
+                        {item.last_sync_status === 'error' ? ' (com falha; use "Reenviar pendentes")' : ''}
+                      </Text>
+                    )}
                     {item.last_error && (
                       <Text fontSize="xs" color="red.400">
                         Último aviso: {item.last_error}

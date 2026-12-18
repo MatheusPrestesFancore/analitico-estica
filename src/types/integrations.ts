@@ -26,7 +26,12 @@ export type EsticaFieldKey =
   | 'cancelamentos'
   | 'total_atendimentos'
   | 'no_show_experimental'
-  | 'observacoes';
+  | 'observacoes'
+  // Consolidado semanal (integration_type = indicadores_consolidados)
+  | 'semana'
+  | 'periodo_semana'
+  | 'data_final'
+  | 'sessoes_realizadas';
 
 export interface EsticaFieldDefinition {
   key: EsticaFieldKey;
@@ -34,6 +39,38 @@ export interface EsticaFieldDefinition {
   category: EsticaFieldCategory;
   description: string;
   sampleValue: string | number;
+}
+
+/** Consolidado semanal de uma unidade (somente movimentos Enviados), calculado a partir do Firestore. */
+export interface WeeklyConsolidation {
+  unidade_id: string;
+  unidade_nome: string;
+  /** Ano ISO da semana (pode diferir do ano civil na virada do ano). */
+  iso_year: number;
+  iso_week: number;
+  /** Ex.: "2026-W51" */
+  week_key: string;
+  /** Segunda-feira (AAAA-MM-DD) */
+  week_start: string;
+  /** Domingo (AAAA-MM-DD) = Data Final */
+  week_end: string;
+  /** Ex.: "14/12 a 20/12" */
+  periodo_label: string;
+  /** Soma de total_atendimentos dos movimentos Enviados da semana */
+  sessoes_realizadas: number;
+  sessoes_25: number;
+  sessoes_50: number;
+  sessoes_experimentais: number;
+  faltas_experimentais: number;
+  faltas_clientes: number;
+  cancelamentos: number;
+  /** faltas exp. / (sessões exp. + faltas exp.) × 100, ou null sem base */
+  no_show_percentual: number | null;
+  observacoes: string;
+  movements_count: number;
+  movement_ids: string[];
+  /** Impressão digital do conteúdo consolidado (detecta necessidade de reenvio). */
+  fingerprint: string;
 }
 
 export interface ColumnMappingEntry {
@@ -94,6 +131,8 @@ export interface IntegrationSyncLog {
   integration_id: string;
   unidade_id: string;
   movement_id: string;
+  /** Preenchido nas integrações de consolidado semanal (ex.: "2026-W51"). */
+  week_key?: string;
   status: 'not_configured' | 'skipped_inactive' | 'success' | 'error';
   operation?: 'insert' | 'update' | 'none';
   error_message?: string;

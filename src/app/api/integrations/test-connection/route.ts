@@ -6,8 +6,16 @@ import {
   requireAuthenticatedSession,
 } from '@/src/services/auth/firebaseServerAuth';
 import { runIntegrationLifecycleAction } from '@/src/services/integrations/firestoreIntegrationService';
-import { verifyGoogleSheetAccess } from '@/src/services/integrations/googleSheetsApiClient';
-import { extractSpreadsheetId } from '@/src/services/integrations/spreadsheetUtils';
+import {
+  readSheetHeaderRows,
+  verifyGoogleSheetAccess,
+} from '@/src/services/integrations/googleSheetsApiClient';
+import {
+  extractSpreadsheetId,
+  normalizeColumnLetter,
+  suggestColumnsFromHeaders,
+} from '@/src/services/integrations/spreadsheetUtils';
+import type { IntegrationType } from '@/src/types/integrations';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -29,6 +37,8 @@ export async function POST(req: NextRequest) {
       spreadsheet_url?: string;
       spreadsheet_id?: string;
       sheet_name?: string;
+      integration_type?: IntegrationType;
+      write_test_column?: string;
     };
 
     if (body.integration_id) {
@@ -57,8 +67,25 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const check = await verifyGoogleSheetAccess(spreadsheetId, sheetName);
-    return NextResponse.json(check);
+    // Teste de escrita não destrutivo (regrava o mesmo conteúdo) quando uma coluna é informada.
+    const writeTestColumn = normalizeColumnLetter(body.write_test_column || '') || null;
+    const check = await verifyGoogleSheetAccess(spreadsheetId, sheetName, { writeTestColumn });
+    if (!check.ok) {
+      return NextResponse.json(check);
+    }
+    // Sugestão de colunas pelo cabeçalho (somente leitura). O valor do administrador prevalece.
+    let header_suggestions = {};
+    try {
+      const type: IntegrationType =
+        body.integration_type === 'indicadores_consolidados' ? 'indicadores_consolidados' : 'movimentos_diarios';
+      header_suggestions = suggestColumnsFromHeaders(
+        await readSheetHeaderRows(spreadsheetId, sheetName),
+        type
+      );
+    } catch (err) {
+      console.error('Falha ao ler cabeçalhos para sugestão de mapeamento:', err);
+    }
+    return NextResponse.json({ ...check, header_suggestions });
   } catch (err) {
     const mapped = handleAuthOrConfigError(err);
     return NextResponse.json(mapped.body, { status: mapped.status });

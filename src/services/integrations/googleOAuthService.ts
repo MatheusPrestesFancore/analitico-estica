@@ -344,6 +344,22 @@ export interface GoogleOAuthStatus {
   source: 'firestore' | 'env' | null;
   account_email: string | null;
   connected_at: string | null;
+  /** Somente os NOMES das variáveis obrigatórias ausentes no servidor (nunca valores). */
+  missing_env: string[];
+}
+
+/** Variáveis exigidas pela integração com o Google Sheets (validadas só no servidor). */
+export const REQUIRED_SHEETS_ENV = [
+  'GOOGLE_OAUTH_CLIENT_ID',
+  'GOOGLE_OAUTH_CLIENT_SECRET',
+  'GOOGLE_OAUTH_REDIRECT_URI',
+  'GOOGLE_TOKEN_ENCRYPTION_KEY',
+  'SYNC_SERVICE_EMAIL',
+  'SYNC_SERVICE_PASSWORD',
+] as const;
+
+export function missingSheetsEnv(env: NodeJS.ProcessEnv = process.env): string[] {
+  return REQUIRED_SHEETS_ENV.filter((name) => !String(env[name] ?? '').trim());
 }
 
 export async function getGoogleOAuthStatus(
@@ -367,5 +383,6 @@ export async function getGoogleOAuthStatus(
     source,
     account_email: stored?.account_email ?? null,
     connected_at: stored?.connected_at ?? null,
+    missing_env: missingSheetsEnv(),
   };
 }

@@ -8,6 +8,14 @@ export interface MovementSyncSummary {
   triggered: boolean;
   total_active_integrations: number;
   synced_count: number;
+  /**
+   * Situação da sincronização deste envio com o Google Sheets:
+   *  synced          → todas as planilhas ativas atualizadas
+   *  error           → movimento salvo, mas ao menos uma planilha falhou (reenvio pendente)
+   *  pending         → sincronização em andamento por outro envio; será concluída no reenvio
+   *  not_configured  → nenhuma planilha ativa / integração não configurada
+   */
+  sync_status?: 'pending' | 'synced' | 'error' | 'not_configured';
   failed_count: number;
   last_sync_at?: string;
   details?: string;
