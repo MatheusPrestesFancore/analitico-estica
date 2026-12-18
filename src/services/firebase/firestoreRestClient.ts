@@ -8,6 +8,11 @@
 export class FirestoreRestError extends Error {
   statusCode: number;
   code: string;
+  /** Status/mensagem originais do Firestore (somente para logs do servidor; nunca contém token). */
+  firestoreStatus?: string;
+  firestoreMessage?: string;
+  /** Operação REST que falhou (ex.: "commit [...]", "get movement_locks/..."). */
+  operation?: string;
 
   constructor(statusCode: number, code: string, message: string) {
     super(message);
@@ -21,6 +26,8 @@ export interface FirestoreDocSnapshot<T = Record<string, unknown>> {
   id: string;
   exists: boolean;
   data: T | null;
+  /** updateTime do documento lido; usado como pré-condição otimista no commit. */
+  updateTime?: string;
 }
 
 export type FirestoreWriteOp =
@@ -29,6 +36,8 @@ export type FirestoreWriteOp =
       type: 'set';
       path: string;
       data: Record<string, unknown>;
+      /** Pré-condição otimista: só grava se o documento ainda tiver este updateTime. */
+      ifUpdateTime?: string;
     }
   | {
       /** Cria o documento; falha (409) se ele já existir. */
@@ -45,6 +54,8 @@ export type FirestoreWriteOp =
   | {
       type: 'delete';
       path: string;
+      /** Pré-condição otimista: só exclui se o documento ainda tiver este updateTime. */
+      ifUpdateTime?: string;
     };
 
 export type FirestoreFilterOp =
@@ -263,6 +274,19 @@ async function parseErrorResponse(res: Response): Promise<{
 export function mapHttpFailure(
   httpStatus: number,
   status: string,
+  message: string,
+  operation?: string
+): FirestoreRestError {
+  const err = mapHttpFailureCode(httpStatus, status, message);
+  err.firestoreStatus = status;
+  err.firestoreMessage = message;
+  err.operation = operation;
+  return err;
+}
+
+function mapHttpFailureCode(
+  httpStatus: number,
+  status: string,
   message: string
 ): FirestoreRestError {
   if (httpStatus === 401 || status === 'UNAUTHENTICATED') {
@@ -297,7 +321,10 @@ function formatWrites(writes: FirestoreWriteOp[], documentRoot: string) {
   return writes.map((w) => {
     const docName = `${documentRoot}/${encodeDocPath(w.path)}`;
     if (w.type === 'delete') {
-      return { delete: docName };
+      return {
+        delete: docName,
+        ...(w.ifUpdateTime ? { currentDocument: { updateTime: w.ifUpdateTime } } : {}),
+      };
     }
     if (w.type === 'update') {
       return {
@@ -314,6 +341,7 @@ function formatWrites(writes: FirestoreWriteOp[], documentRoot: string) {
     }
     return {
       update: { name: docName, fields: toFirestoreFields(w.data) },
+      ...(w.ifUpdateTime ? { currentDocument: { updateTime: w.ifUpdateTime } } : {}),
     };
   });
 }
@@ -346,18 +374,20 @@ export class RestFirestoreClient implements FirestoreDbClient {
 
     if (!res.ok) {
       const err = await parseErrorResponse(res);
-      throw mapHttpFailure(res.status, err.status, err.message);
+      throw mapHttpFailure(res.status, err.status, err.message, `get ${path}`);
     }
 
     const doc = (await res.json()) as {
       name: string;
       fields?: Record<string, FirestoreRestValue>;
+      updateTime?: string;
     };
 
     return {
       id: extractDocId(doc.name),
       exists: true,
       data: fromFirestoreFields(doc.fields ?? {}) as T,
+      updateTime: doc.updateTime,
     };
   }
 
@@ -405,7 +435,7 @@ export class RestFirestoreClient implements FirestoreDbClient {
 
     if (!res.ok) {
       const err = await parseErrorResponse(res);
-      throw mapHttpFailure(res.status, err.status, err.message);
+      throw mapHttpFailure(res.status, err.status, err.message, `runQuery ${collectionId}`);
     }
 
     const rows = (await res.json()) as Array<{
@@ -442,7 +472,7 @@ export class RestFirestoreClient implements FirestoreDbClient {
 
     if (!res.ok) {
       const err = await parseErrorResponse(res);
-      throw mapHttpFailure(res.status, err.status, err.message);
+      throw mapHttpFailure(res.status, err.status, err.message, 'beginTransaction');
     }
 
     const body = (await res.json()) as { transaction: string };
@@ -482,7 +512,12 @@ export class RestFirestoreClient implements FirestoreDbClient {
 
     if (!res.ok) {
       const err = await parseErrorResponse(res);
-      throw mapHttpFailure(res.status, err.status, err.message);
+      throw mapHttpFailure(
+        res.status,
+        err.status,
+        err.message,
+        `commit [${writes.map((w) => `${w.type} ${w.path}`).join(', ')}]`
+      );
     }
   }
 

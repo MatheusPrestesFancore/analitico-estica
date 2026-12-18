@@ -14,12 +14,14 @@ import {
   HStack,
   IconButton,
   Input,
+  InputGroup,
+  InputRightElement,
   Text,
   useColorMode,
   useColorModeValue,
   VStack,
 } from '@chakra-ui/react';
-import { MoonIcon, SunIcon } from '@chakra-ui/icons';
+import { MoonIcon, SunIcon, ViewIcon, ViewOffIcon } from '@chakra-ui/icons';
 import { useEsticaSession } from '@/src/context/EsticaSessionContext';
 
 function LoginContent() {
@@ -33,6 +35,7 @@ function LoginContent() {
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -175,15 +178,31 @@ function LoginContent() {
                 <FormLabel fontSize="sm" fontWeight="600">
                   Senha
                 </FormLabel>
-                <Input
-                  type="password"
-                  placeholder="••••••••"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  bg={inputBg}
-                  borderColor={borderColor}
-                  focusBorderColor={brandBlue}
-                />
+                <InputGroup>
+                  <Input
+                    type={showPassword ? 'text' : 'password'}
+                    placeholder="••••••••"
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    bg={inputBg}
+                    borderColor={borderColor}
+                    focusBorderColor={brandBlue}
+                    pr="3rem"
+                  />
+                  <InputRightElement width="3rem">
+                    <IconButton
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                      title={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                      aria-pressed={showPassword}
+                      icon={showPassword ? <ViewOffIcon /> : <ViewIcon />}
+                      onClick={() => setShowPassword((v) => !v)}
+                    />
+                  </InputRightElement>
+                </InputGroup>
               </FormControl>
 
               <Button

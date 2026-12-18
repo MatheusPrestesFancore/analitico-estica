@@ -151,6 +151,24 @@ describe('Movimento diário — envio, imutabilidade e duplicidade', () => {
     expect(db.docsIn('movements')).toHaveLength(0);
   });
 
+  it('edição concorrente: pré-condição updateTime rejeita o commit e a nova tentativa usa a versão atual', async () => {
+    const db = new FakeFirestore();
+    const first = await save(db, {});
+    const id = first.record!.movement_id;
+    let injected = false;
+    db.beforeCommit = (writes) => {
+      if (injected) return;
+      injected = true;
+      // Outro usuário grava o mesmo rascunho entre a leitura e o commit
+      const mvPath = writes.find((w) => w.path.startsWith('movements/'))!.path;
+      db.seed(mvPath, { ...db.get<MovementRecord>(mvPath)!, revisao: 2, sessoes_25: 9 });
+    };
+    const res = await save(db, { movement_id: id, sessoes_25: 1 });
+    expect(res.ok).toBe(true);
+    expect(res.record!.revisao).toBe(3);
+    expect(db.get<MovementRecord>(`movements/${id}`)!.sessoes_25).toBe(1);
+  });
+
   it('repete a transação em caso de ABORTED e conclui', async () => {
     const db = new FakeFirestore();
     db.abortNextCommits = 2;

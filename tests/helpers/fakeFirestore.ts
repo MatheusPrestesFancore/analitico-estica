@@ -18,8 +18,18 @@ export class FakeFirestore implements FirestoreDbClient {
   abortNextCommits = 0;
   private txCounter = 0;
 
+  /** updateTime simulado por documento (pré-condição otimista). */
+  private versions = new Map<string, string>();
+  private clock = 0;
+
+  private touch(path: string): void {
+    this.clock += 1;
+    this.versions.set(path, `t${this.clock}`);
+  }
+
   seed(path: string, data: Record<string, unknown>): void {
     this.docs.set(path, structuredClone(data));
+    this.touch(path);
   }
 
   get<T = Record<string, unknown>>(path: string): T | undefined {
@@ -30,7 +40,9 @@ export class FakeFirestore implements FirestoreDbClient {
   async getDocument<T = Record<string, unknown>>(path: string): Promise<FirestoreDocSnapshot<T>> {
     const id = path.split('/').pop() || '';
     const d = this.docs.get(path);
-    return d ? { id, exists: true, data: structuredClone(d) as T } : { id, exists: false, data: null };
+    return d
+      ? { id, exists: true, data: structuredClone(d) as T, updateTime: this.versions.get(path) }
+      : { id, exists: false, data: null };
   }
 
   async runQuery<T = Record<string, unknown>>(
@@ -85,11 +97,19 @@ export class FakeFirestore implements FirestoreDbClient {
       if (w.type === 'update' && !exists) {
         throw new FirestoreRestError(404, 'NOT_FOUND', `missing: ${w.path}`);
       }
+      if ((w.type === 'set' || w.type === 'delete') && w.ifUpdateTime && this.versions.get(w.path) !== w.ifUpdateTime) {
+        throw new FirestoreRestError(409, 'PRECONDITION_FAILED', `stale: ${w.path}`);
+      }
     }
     for (const w of writes) {
-      if (w.type === 'delete') this.docs.delete(w.path);
-      else if (w.type === 'update') this.docs.set(w.path, { ...this.docs.get(w.path), ...structuredClone(w.data) });
+      if (w.type === 'delete') {
+        this.docs.delete(w.path);
+        this.versions.delete(w.path);
+        continue;
+      }
+      if (w.type === 'update') this.docs.set(w.path, { ...this.docs.get(w.path), ...structuredClone(w.data) });
       else this.docs.set(w.path, structuredClone(w.data));
+      this.touch(w.path);
     }
     this.commits.push(writes);
   }

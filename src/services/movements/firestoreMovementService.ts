@@ -326,18 +326,40 @@ function validateInput(rawInput: SaveMovementInput): ValidatedMovementInput {
   };
 }
 
+/** Etapa atual da gravação, registrada nos logs de diagnóstico (sem dados sensíveis). */
+interface SaveTrace {
+  stage: string;
+  movement_id?: string;
+  unidade_id?: string;
+  slot?: string;
+  writes?: string[];
+}
+
+/**
+ * Gravação atômica com concorrência OTIMISTA — o mesmo modelo usado pelos SDKs
+ * oficiais do Firebase: leituras comuns (que retornam updateTime) seguidas de um
+ * único commit atômico com pré-condições (exists=false nas criações e
+ * updateTime nos documentos lidos). Se outro usuário gravar entre a leitura e o
+ * commit, o Firestore rejeita o commit inteiro (FAILED_PRECONDITION) e a
+ * operação é repetida a partir de novas leituras.
+ *
+ * Não usamos beginTransaction/leituras transacionais via REST com o token do
+ * usuário final: esse caminho (transação pessimista do lado do servidor) não é o
+ * usado pelos SDKs, não é coberto pelos testes de regras e, no Emulator, as
+ * leituras transacionais nem chegam a responder.
+ */
 async function runSaveTransaction(
   input: ValidatedMovementInput,
   rawInput: SaveMovementInput,
   session: AuthenticatedEsticaSession,
   idToken: string,
-  db: FirestoreDbClient
+  db: FirestoreDbClient,
+  trace: SaveTrace
 ): Promise<MovementRecord> {
   const totals = calculateMovementTotals(input.s25, input.s50, input.sExp, input.fExp);
   const now = new Date().toISOString();
   const existingId = rawInput.movement_id?.trim() || null;
 
-  const txId = await db.beginTransaction(idToken);
   const writes: FirestoreWriteOp[] = [];
 
   if (existingId) {
@@ -345,7 +367,9 @@ async function runSaveTransaction(
       throw new AuthHttpError(400, 'INVALID_MOVEMENT_ID', 'Identificador de movimento inválido.');
     }
     const movementPath = `movements/${existingId}`;
-    const existingSnap = await db.getDocument<MovementRecord>(movementPath, idToken, txId);
+    trace.stage = 'read_existing_movement';
+    trace.movement_id = existingId;
+    const existingSnap = await db.getDocument<MovementRecord>(movementPath, idToken);
     if (!existingSnap.exists || !existingSnap.data) {
       throw new AuthHttpError(404, 'MOVEMENT_NOT_FOUND', 'Movimento não encontrado.');
     }
@@ -374,11 +398,13 @@ async function runSaveTransaction(
     const newSlotKey = buildSlotKey(existing.unidade_id, input.dataMovimento, input.periodo);
     const oldSlotKey = buildSlotKey(existing.unidade_id, existing.data_movimento, existing.periodo);
     const newSlotPath = `movement_locks/${newSlotKey}`;
+    trace.unidade_id = existing.unidade_id;
+    trace.slot = newSlotKey;
 
+    trace.stage = 'read_lock';
     const newSlotSnap = await db.getDocument<{ movement_id?: string; status?: string }>(
       newSlotPath,
-      idToken,
-      txId
+      idToken
     );
     if (newSlotSnap.exists && newSlotSnap.data?.movement_id !== existingId) {
       throw new AuthHttpError(
@@ -392,9 +418,10 @@ async function runSaveTransaction(
 
     if (oldSlotKey !== newSlotKey) {
       const oldSlotPath = `movement_locks/${oldSlotKey}`;
-      const oldSlotSnap = await db.getDocument<{ movement_id?: string }>(oldSlotPath, idToken, txId);
+      trace.stage = 'read_old_lock';
+      const oldSlotSnap = await db.getDocument<{ movement_id?: string }>(oldSlotPath, idToken);
       if (oldSlotSnap.exists && oldSlotSnap.data?.movement_id === existingId) {
-        writes.push({ type: 'delete', path: oldSlotPath });
+        writes.push({ type: 'delete', path: oldSlotPath, ifUpdateTime: oldSlotSnap.updateTime });
       }
     }
 
@@ -426,14 +453,21 @@ async function runSaveTransaction(
       updated_at: now,
     };
 
-    writes.push({ type: 'set', path: movementPath, data: toPersistedMovement(saved) });
+    writes.push({
+      type: 'set',
+      path: movementPath,
+      data: toPersistedMovement(saved),
+      ifUpdateTime: existingSnap.updateTime,
+    });
     writes.push(
       newSlotSnap.exists
-        ? { type: 'set', path: newSlotPath, data: lockDoc(saved, now) }
+        ? { type: 'set', path: newSlotPath, data: lockDoc(saved, now), ifUpdateTime: newSlotSnap.updateTime }
         : { type: 'create', path: newSlotPath, data: lockDoc(saved, now) }
     );
 
-    await db.commitTransaction(txId, writes, idToken);
+    trace.stage = 'commit_update';
+    trace.writes = writes.map((w) => `${w.type} ${w.path}`);
+    await db.commitWrites(writes, idToken);
     return saved;
   }
 
@@ -451,8 +485,12 @@ async function runSaveTransaction(
     );
   }
 
-  const slotPath = `movement_locks/${buildSlotKey(targetUnit.unidade_id, input.dataMovimento, input.periodo)}`;
-  const slotSnap = await db.getDocument<{ status?: string }>(slotPath, idToken, txId);
+  const slotKey = buildSlotKey(targetUnit.unidade_id, input.dataMovimento, input.periodo);
+  const slotPath = `movement_locks/${slotKey}`;
+  trace.unidade_id = targetUnit.unidade_id;
+  trace.slot = slotKey;
+  trace.stage = 'read_lock';
+  const slotSnap = await db.getDocument<{ status?: string }>(slotPath, idToken);
   if (slotSnap.exists) {
     throw new AuthHttpError(
       409,
@@ -491,13 +529,62 @@ async function runSaveTransaction(
     updated_at: now,
   };
 
-  // 'create' = pré-condição "não existe": mesmo fora da transação, uma segunda
-  // gravação concorrente para o mesmo slot é rejeitada pelo Firestore.
+  // 'create' = pré-condição "não existe": uma segunda gravação concorrente para o
+  // mesmo slot é rejeitada pelo Firestore (e pelas regras, via !exists da trava).
   writes.push({ type: 'create', path: `movements/${movementId}`, data: toPersistedMovement(saved) });
   writes.push({ type: 'create', path: slotPath, data: lockDoc(saved, now) });
 
-  await db.commitTransaction(txId, writes, idToken);
+  trace.stage = 'commit_create';
+  trace.movement_id = movementId;
+  trace.writes = writes.map((w) => `${w.type} ${w.path}`);
+  await db.commitWrites(writes, idToken);
   return saved;
+}
+
+/**
+ * Log diagnóstico seguro da gravação: identifica a etapa/operação exata que falhou e o
+ * retorno do Firestore. NUNCA registra token, senha, credenciais ou o corpo do formulário.
+ */
+function logSaveFailure(
+  kind: 'retry' | 'fail',
+  err: unknown,
+  trace: SaveTrace,
+  session: AuthenticatedEsticaSession,
+  input: ValidatedMovementInput,
+  attempt: number
+): void {
+  const base = {
+    kind,
+    attempt,
+    stage: trace.stage,
+    uid: session.user.user_id,
+    role: session.user.role,
+    profile_unidade_id: session.user.unidade_id,
+    authorized_unit_ids: session.authorized_units.map((u) => u.unidade_id),
+    unidade_id: trace.unidade_id,
+    movement_id: trace.movement_id,
+    slot: trace.slot,
+    writes: trace.writes,
+    status: input.status,
+    data_movimento: input.dataMovimento,
+    periodo: input.periodo,
+  };
+  if (err instanceof FirestoreRestError) {
+    const log = kind === 'retry' ? console.warn : console.error;
+    log('[movements.save]', {
+      ...base,
+      code: err.code,
+      http_status: err.statusCode,
+      firestore_status: err.firestoreStatus,
+      firestore_message: err.firestoreMessage,
+      operation: err.operation,
+    });
+  } else if (err instanceof AuthHttpError) {
+    // Recusas de negócio (duplicidade, enviado, unidade): informativas.
+    console.info('[movements.save]', { ...base, code: err.code, http_status: err.statusCode });
+  } else {
+    console.error('[movements.save]', { ...base, error: (err as Error)?.message });
+  }
 }
 
 function toFailure(err: unknown): SaveMovementResult | null {
@@ -562,18 +649,23 @@ export async function saveMovementTransactional(
 
   let saved: MovementRecord | null = null;
   for (let attempt = 1; attempt <= MAX_TX_ATTEMPTS; attempt += 1) {
+    const trace: SaveTrace = { stage: 'start' };
     try {
-      saved = await runSaveTransaction(input, rawInput, session, idToken, db);
+      saved = await runSaveTransaction(input, rawInput, session, idToken, db, trace);
       break;
     } catch (err) {
-      // Conflito de transação (ABORTED): repete; a próxima leitura enxerga a trava gravada pelo concorrente.
+      // Conflito (ABORTED) ou pré-condição violada por gravação concorrente: repete a
+      // partir de novas leituras. A próxima leitura enxerga a trava/versão gravada pelo
+      // concorrente e devolve DUPLICATE_MOVEMENT ou SENT_IMMUTABLE conforme o caso.
       if (
         err instanceof FirestoreRestError &&
-        err.code === 'TRANSACTION_CONFLICT' &&
+        ['TRANSACTION_CONFLICT', 'PRECONDITION_FAILED', 'ALREADY_EXISTS'].includes(err.code) &&
         attempt < MAX_TX_ATTEMPTS
       ) {
+        logSaveFailure('retry', err, trace, session, input, attempt);
         continue;
       }
+      logSaveFailure('fail', err, trace, session, input, attempt);
       const failure = toFailure(err);
       if (failure) return failure;
       throw err;

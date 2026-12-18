@@ -89,8 +89,9 @@ async function claimSync(
   const path = `integration_sync_state/${stateId}`;
   const nowMs = d.now();
   try {
-    const tx = await d.db.beginTransaction(token);
-    const snap = await d.db.getDocument<SyncStateDoc>(path, token, tx);
+    // Concorrência otimista (mesmo modelo dos SDKs): leitura comum + commit com
+    // pré-condição (exists=false ou updateTime). Sem transação REST do lado do servidor.
+    const snap = await d.db.getDocument<SyncStateDoc>(path, token);
     if (snap.exists && snap.data) {
       if (snap.data.status === 'success') {
         return { claimed: false, reason: 'already_synced' };
@@ -117,9 +118,13 @@ async function claimSync(
       synced_at: null,
       updated_at: new Date(nowMs).toISOString(),
     };
-    await d.db.commitTransaction(
-      tx,
-      [{ type: snap.exists ? 'set' : 'create', path, data: doc as unknown as Record<string, unknown> }],
+    const data = doc as unknown as Record<string, unknown>;
+    await d.db.commitWrites(
+      [
+        snap.exists
+          ? { type: 'set', path, data, ifUpdateTime: snap.updateTime }
+          : { type: 'create', path, data },
+      ],
       token
     );
     return { claimed: true, attempts };
