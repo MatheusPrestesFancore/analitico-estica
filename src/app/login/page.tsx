@@ -165,7 +165,7 @@ function LoginContent() {
                 </FormLabel>
                 <Input
                   type="email"
-                  placeholder="seu.email@estica.com.br"
+                  placeholder="E-mail"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   bg={inputBg}
@@ -181,7 +181,7 @@ function LoginContent() {
                 <InputGroup>
                   <Input
                     type={showPassword ? 'text' : 'password'}
-                    placeholder="••••••••"
+                    placeholder="Senha"
                     autoComplete="current-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
@@ -216,7 +216,7 @@ function LoginContent() {
                 w="full"
                 mt={1}
               >
-                Entrar →
+                Entrar
               </Button>
             </VStack>
           </Box>
